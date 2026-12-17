@@ -39,6 +39,7 @@ class FakeRunner:
         self.calls = []
         self.on_notify = None
         self.dialog_out = '{"code":-1,"text":"yes"}'
+        self.dialog_outs = []
 
     def __call__(self, argv, timeout=None):
         self.calls.append(argv)
@@ -46,7 +47,7 @@ class FakeRunner:
         if prog == "termux-notification" and self.on_notify:
             self.on_notify(argv)
         if prog == "termux-dialog":
-            return 0, self.dialog_out, ""
+            return 0, (self.dialog_outs.pop(0) if self.dialog_outs else self.dialog_out), ""
         return 0, "", ""
 
 
@@ -72,17 +73,24 @@ def press(argv, button, typed=None):
 
 
 class Base(unittest.TestCase):
+    presenter = None
+
     def setUp(self):
         mode_file = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "mode")
         if os.path.exists(mode_file):
             os.unlink(mode_file)
         self.runner = FakeRunner()
-        self.httpd, self.bridge = bridge_mod.serve("127.0.0.1", 0, TOKEN, run=self.runner)
+        self.presenter = self.make_presenter()
+        self.httpd, self.bridge = bridge_mod.serve("127.0.0.1", 0, TOKEN, run=self.runner,
+                                                   presenter=self.presenter)
         threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         os.environ["TNOTIFY_URL"] = self.url
         os.environ["TNOTIFY_TOKEN"] = TOKEN
         os.environ.pop("TNOTIFY_HOOKS", None)
+
+    def make_presenter(self):
+        return None
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -319,6 +327,131 @@ class ChooseTests(Base):
         self.runner.on_notify = lambda argv: press(argv, "--button1-action")
         rc, out, _ = self.cli("choose", "Deploy?", "Yes=ship it", "No=wait", "--timeout", "10")
         self.assertEqual((rc, out), (0, "Yes"))
+
+
+class FakePresenter:
+    def __init__(self, ready=True):
+        self.ready = ready
+        self.shown = []
+        self.closed = []
+        self.on_present = None
+
+    def present(self, rid, questions, deliver):
+        if not self.ready:
+            raise bridge_mod.NotReady("no")
+        self.shown.append((rid, questions, deliver))
+        if self.on_present:
+            threading.Thread(target=self.on_present, args=(questions, deliver), daemon=True).start()
+
+    def close(self, rid):
+        self.closed.append(rid)
+
+
+def answer_later(status, answers):
+    def go(questions, deliver):
+        time.sleep(0.1)
+        deliver(status, answers)
+    return go
+
+
+class PopupTests(ChooseTests):
+    def make_presenter(self):
+        return FakePresenter()
+
+    def notifications(self):
+        return [c for c in self.runner.calls if os.path.basename(c[0]) == "termux-notification"]
+
+    def test_desk_mode_opens_popup_without_notification(self):
+        self.cli("mode", "desk")
+        self.presenter.on_present = answer_later("answered", {"Which layout?": "Tabs"})
+        res = self.choose([q("Which layout?", ["Sidebar", "Tabs", "Single page"])])
+        self.assertEqual((res["status"], res["answers"]), ("answered", {"Which layout?": "Tabs"}))
+        self.assertEqual(self.notifications(), [])
+
+    def test_desk_mode_falls_back_to_notification_when_gui_not_ready(self):
+        self.cli("mode", "desk")
+        self.presenter.ready = False
+        self.runner.on_notify = lambda argv: press(argv, "--button1-action")
+        res = self.choose([q("A?", ["1", "2"])])
+        self.assertEqual(res["answers"], {"A?": "1"})
+
+    def test_away_tap_opens_popup_and_removes_notification(self):
+        self.presenter.on_present = answer_later("answered", {"A?": "custom"})
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        res = self.choose([q("A?", ["1", "2", "3", "4"])])
+        self.assertEqual(res["answers"], {"A?": "custom"})
+        self.assertEqual(len(self.presenter.shown), 1)
+        self.wait_calls(1, "termux-notification-remove")
+
+    def test_button_answer_closes_open_popup(self):
+        def both(argv):
+            press(argv, "--action")
+            threading.Timer(0.6, lambda: press(argv, "--button2-action")).start()
+        self.runner.on_notify = both
+        res = self.choose([q("A?", ["1", "2"])])
+        self.assertEqual(res["answers"], {"A?": "2"})
+        self.assertEqual(len(self.presenter.closed), 1)
+
+    def test_popup_terminal_status(self):
+        self.cli("mode", "desk")
+        self.presenter.on_present = answer_later("terminal", {})
+        self.assertEqual(self.choose([q("A?", ["1", "2"])])["status"], "terminal")
+
+    def test_open_with_bad_nonce(self):
+        self.assertEqual(self.raw("/_open/abc?k=bad", b"", token=None), 404)
+
+    def test_desk_ask_uses_popup_free_text(self):
+        self.cli("mode", "desk")
+        self.presenter.on_present = answer_later("answered", {"Commit message?": "fix it"})
+        self.assertEqual(self.cli("ask", "Commit message?", "--timeout", "10")[1], "fix it")
+        self.assertEqual(self.presenter.shown[0][1][0]["options"], [])
+
+
+class DialogFallbackTests(ChooseTests):
+    """No Termux:GUI: tapping the notification falls back to termux-dialog."""
+
+    def test_tap_opens_radio_dialog(self):
+        self.runner.dialog_out = '{"code":-1,"text":"3","index":2}'
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        res = self.choose([q("A?", ["1", "2", "3", "4"])])
+        self.assertEqual(res["answers"], {"A?": "3"})
+        dialog = [c for c in self.runner.calls if os.path.basename(c[0]) == "termux-dialog"][0]
+        self.assertEqual(dialog[1], "radio")
+        self.assertEqual(dialog[dialog.index("-v") + 1], "1,2,3,4,Other…")
+
+    def test_other_asks_for_text(self):
+        self.runner.dialog_outs = ['{"code":-1,"text":"Other…"}', '{"code":-1,"text":"my own"}']
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        self.assertEqual(self.choose([q("A?", ["1", "2", "3", "4"])])["answers"], {"A?": "my own"})
+
+    def test_cancelled_dialog_keeps_waiting(self):
+        self.runner.dialog_out = '{"code":-2,"text":""}'
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        self.assertEqual(self.choose([q("A?", ["1", "2"])], timeout=1)["status"], "timeout")
+
+
+class GuiStartupTests(unittest.TestCase):
+    def test_make_presenter_uses_termuxgui_when_importable(self):
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        import fake_termuxgui
+        p = bridge_mod.make_presenter(importer=lambda name: fake_termuxgui, start=False)
+        self.assertIsInstance(p, bridge_mod.Presenter)
+
+    def test_make_presenter_none_without_termuxgui(self):
+        def missing(name):
+            raise ImportError(name)
+        self.assertIsNone(bridge_mod.make_presenter(importer=missing, start=False))
+
+    def test_gui_python_choice(self):
+        f = bridge_mod.gui_python
+        self.assertEqual(f(env={"TNOTIFY_PYTHON": "/x/py"}, home="/h", current="/usr/bin/python3",
+                           exists=lambda p: True), "/x/py")
+        self.assertEqual(f(env={}, home="/h", current="/usr/bin/python3",
+                           exists=lambda p: p == "/h/.venv/bin/python3"), "/h/.venv/bin/python3")
+        self.assertIsNone(f(env={}, home="/h", current="/h/.venv/bin/python3", exists=lambda p: True))
+        self.assertIsNone(f(env={}, home="/h", current="/usr/bin/python3", exists=lambda p: False))
+        self.assertIsNone(f(env={"TNOTIFY_REEXEC": "1"}, home="/h", current="/usr/bin/python3",
+                            exists=lambda p: True))
 
 
 class SlashCommandTests(Base):

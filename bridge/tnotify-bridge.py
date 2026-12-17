@@ -16,6 +16,9 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tnotify_gui import NotReady, Presenter  # noqa: E402,F401  (no termuxgui import here)
+
 VERSION = "0.1.0"
 CONFIG_DIR = os.path.expanduser(os.environ.get("TNOTIFY_CONFIG_DIR", "~/.config/tnotify"))
 DIALOG_WIDGETS = {"confirm", "text", "radio", "checkbox", "spinner", "date", "time", "counter"}
@@ -139,6 +142,9 @@ class Pending:
         self.reply = None
         self.status = None
         self.index = None
+        self.questions = None
+        self.popup_status = None
+        self.answers = {}
         self.nonce = secrets.token_urlsafe(16)
 
 
@@ -146,7 +152,8 @@ class Bridge:
     ROUTES = {"/notify": "notify", "/ask": "ask", "/dialog": "dialog", "/choose": "choose",
               "/toast": "toast", "/vibrate": "vibrate", "/remove": "remove"}
 
-    def __init__(self, token, port, run=None):
+    def __init__(self, token, port, run=None, presenter=None):
+        self.presenter = presenter
         self.token = token
         self.port = port
         self.pending = {}
@@ -202,81 +209,174 @@ class Bridge:
             return f"{curl} --data-binary @- '{url}' <<'TNOTIFY_EOF'\n$REPLY\nTNOTIFY_EOF"
         return f"{curl} --data-binary '' '{url}'"
 
-    def ask(self, d):
-        rid, p = self._new_pending()
-        nid = s(d.get("id") or f"tnotify-ask-{rid}", 100)
-        timeout = num(d.get("timeout"), 600.0)
-        argv = [
-            which("termux-notification"), "--id", nid, "--ongoing", "--priority", "high",
-            "-t", s(d.get("title") or "Claude asks"), "-c", s(d.get("content")),
-            "--button1", "Reply", "--button1-action", self._cb(rid, p.nonce, "reply", reply=True),
-            "--button2", "OK", "--button2-action", self._cb(rid, p.nonce, "dismissed"),
-            "--on-delete", self._cb(rid, p.nonce, "dismissed"),
-        ]
-        try:
-            rc, _, err = self.run(argv, timeout=60)
-            if rc != 0:
-                return self._result(rc, err)
-            if not p.event.wait(timeout if timeout > 0 else None):
-                return 200, {"ok": True, "status": "timeout", "reply": ""}
-            return 200, {"ok": True, "status": p.status, "reply": p.reply}
-        finally:
-            with self.lock:
-                self.pending.pop(rid, None)
-            self.fire([which("termux-notification-remove"), nid])
-
-    def _new_pending(self):
+    def _new_pending(self, questions=None):
         rid = secrets.token_hex(8)
         p = Pending()
+        p.questions = questions
         with self.lock:
             self.pending[rid] = p
         return rid, p
+
+    def _popup_cb(self, p):
+        def deliver(status, answers):
+            with self.lock:
+                if p.event.is_set():
+                    return
+                p.status, p.popup_status, p.answers = "popup", status, dict(answers or {})
+                p.event.set()
+        return deliver
+
+    def _gui_ready(self):
+        return self.presenter is not None and getattr(self.presenter, "ready", False)
+
+    def _question(self, questions, timeout, notification):
+        """Shared flow for ask/choose. Desk mode with a ready popup shows it directly; otherwise
+        a notification is posted (its text opens the popup). Returns (status, answers, pending)."""
+        rid, p = self._new_pending(questions)
+        nid = f"tnotify-q-{rid}"
+        popup = False
+        if read_mode() == "desk" and self._gui_ready():
+            try:
+                self.presenter.present(rid, questions, self._popup_cb(p))
+                popup = True
+            except Exception:
+                popup = False
+        try:
+            if not popup:
+                argv = notification(rid, p, nid) + ["--action", self._open_cb(rid, p.nonce)]
+                rc, _, err = self.run(argv, timeout=60)
+                if rc != 0:
+                    return "error", {"error": (err or "").strip() or f"exit {rc}"}, p
+            if not p.event.wait(timeout if timeout > 0 else None):
+                return "timeout", {}, p
+            if p.status == "popup":
+                return p.popup_status, p.answers, p
+            first = questions[0]
+            if p.status == "option" and p.index is not None and 0 <= p.index < len(first["options"]):
+                return "answered", {first["question"]: first["options"][p.index]["label"]}, p
+            if p.status == "reply" and p.reply:
+                return "answered", {first["question"]: p.reply}, p
+            return ("terminal" if p.status == "terminal" else "dismissed"), {}, p
+        finally:
+            with self.lock:
+                self.pending.pop(rid, None)
+            if self.presenter is not None:
+                try:
+                    self.presenter.close(rid)
+                except Exception:
+                    pass
+            if not popup:
+                self.fire([which("termux-notification-remove"), nid])
+
+    def _open_cb(self, rid, nonce):
+        url = f"http://127.0.0.1:{self.port}/_open/{rid}?k={nonce}"
+        return f"{which('curl')} -s -m 5 -X POST --data-binary '' '{url}'"
+
+    def open(self, rid, nonce):
+        """Notification text tapped: show the popup (or the termux-dialog fallback)."""
+        with self.lock:
+            p = self.pending.get(rid)
+        if not p or not hmac.compare_digest(p.nonce, nonce or "") or not p.questions:
+            return 404, {"ok": False, "error": "unknown request"}
+        target = self._present_popup if self._gui_ready() else self._dialog_fallback
+        threading.Thread(target=target, args=(rid, p), daemon=True).start()
+        return 202, {"ok": True}
+
+    def _present_popup(self, rid, p):
+        try:
+            self.presenter.present(rid, p.questions, self._popup_cb(p))
+        except Exception:
+            self._dialog_fallback(rid, p)
+
+    def _dialog_value(self, argv):
+        rc, out, _ = self.run(argv, timeout=600)
+        try:
+            res = json.loads(out or "{}")
+        except json.JSONDecodeError:
+            return None
+        return None if rc != 0 or res.get("code") == -2 else res
+
+    def _dialog_fallback(self, rid, p):
+        """Ask each question with termux-dialog (labels only); cancelling leaves the question open."""
+        dlg = which("termux-dialog")
+        answers = {}
+        for q in p.questions:
+            labels = [o["label"].replace(",", " ") for o in q["options"]]
+            if not labels:
+                res = self._dialog_value([dlg, "text", "-t", q["question"]])
+                answer = res and res.get("text", "").strip()
+            elif q.get("multiSelect"):
+                res = self._dialog_value([dlg, "checkbox", "-t", q["question"], "-v", ",".join(labels)])
+                if res and isinstance(res.get("values"), list):
+                    answer = ", ".join(v.get("text", "") for v in res["values"])
+                else:
+                    answer = res and res.get("text", "").strip("[] ")
+            else:
+                res = self._dialog_value([dlg, "radio", "-t", q["question"], "-v", ",".join(labels + ["Other…"])])
+                answer = res and res.get("text", "")
+                if answer == "Other…":
+                    res = self._dialog_value([dlg, "text", "-t", q["question"]])
+                    answer = res and res.get("text", "").strip()
+            if not answer:
+                return
+            answers[q["question"]] = answer
+        self._popup_cb(p)("answered", answers)
+
+    def ask(self, d):
+        question = s(d.get("content"))
+        questions = [{"question": question or "Claude asks", "header": s(d.get("title"), 40),
+                      "multiSelect": False, "options": []}]
+
+        def notification(rid, p, nid):
+            return [which("termux-notification"), "--id", s(d.get("id") or nid, 100), "--ongoing",
+                    "--priority", "high", "-t", s(d.get("title") or "Claude asks"), "-c", question,
+                    "--button1", "Reply", "--button1-action", self._cb(rid, p.nonce, "reply", reply=True),
+                    "--button2", "OK", "--button2-action", self._cb(rid, p.nonce, "dismissed"),
+                    "--on-delete", self._cb(rid, p.nonce, "dismissed")]
+
+        status, answers, _ = self._question(questions, num(d.get("timeout"), 600.0), notification)
+        if status == "error":
+            return 502, {"ok": False, **answers}
+        if status == "answered":
+            return 200, {"ok": True, "status": "reply", "reply": answers.get(questions[0]["question"], "")}
+        return 200, {"ok": True, "status": "timeout" if status == "timeout" else "dismissed", "reply": ""}
 
     def choose(self, d):
         try:
             questions = validate_questions(d.get("questions"))
         except ValueError as e:
             return 400, {"ok": False, "error": str(e)}
-        timeout = num(d.get("timeout"), 600.0)
-        rid, p = self._new_pending()
-        nid = f"tnotify-choose-{rid}"
         plan = plan_notification(questions, project=s(d.get("project") or "Claude", 60))
-        argv = [which("termux-notification"), "--id", nid, "--ongoing", "--priority", "high",
-                "-t", plan["title"], "-c", plan["content"],
-                "--on-delete", self._cb(rid, p.nonce, "dismissed")]
-        for n, b in enumerate(plan["buttons"], 1):
-            if b["kind"] == "option":
-                action = self._cb(rid, p.nonce, "option", index=b["index"])
-            elif b["kind"] == "reply":
-                action = self._cb(rid, p.nonce, "reply", reply=True)
-            else:
-                action = self._cb(rid, p.nonce, "terminal")
-            argv += [f"--button{n}", b["label"], f"--button{n}-action", action]
-        try:
-            rc, _, err = self.run(argv, timeout=60)
-            if rc != 0:
-                return self._result(rc, err)
-            if not p.event.wait(timeout if timeout > 0 else None):
-                return 200, {"ok": True, "status": "timeout", "answers": {}}
-            first = questions[0]
-            if p.status == "option" and p.index is not None and 0 <= p.index < len(first["options"]):
-                return 200, {"ok": True, "status": "answered",
-                             "answers": {first["question"]: first["options"][p.index]["label"]}}
-            if p.status == "reply" and p.reply:
-                return 200, {"ok": True, "status": "answered", "answers": {first["question"]: p.reply}}
-            status = "terminal" if p.status == "terminal" else "dismissed"
-            return 200, {"ok": True, "status": status, "answers": {}}
-        finally:
-            with self.lock:
-                self.pending.pop(rid, None)
-            self.fire([which("termux-notification-remove"), nid])
+
+        def notification(rid, p, nid):
+            argv = [which("termux-notification"), "--id", nid, "--ongoing", "--priority", "high",
+                    "-t", plan["title"], "-c", plan["content"],
+                    "--on-delete", self._cb(rid, p.nonce, "dismissed")]
+            for n, b in enumerate(plan["buttons"], 1):
+                if b["kind"] == "option":
+                    action = self._cb(rid, p.nonce, "option", index=b["index"])
+                elif b["kind"] == "reply":
+                    action = self._cb(rid, p.nonce, "reply", reply=True)
+                else:
+                    action = self._cb(rid, p.nonce, "terminal")
+                argv += [f"--button{n}", b["label"], f"--button{n}-action", action]
+            return argv
+
+        status, answers, _ = self._question(questions, num(d.get("timeout"), 600.0), notification)
+        if status == "error":
+            return 502, {"ok": False, **answers}
+        return 200, {"ok": True, "status": status, "answers": answers if status == "answered" else {}}
 
     def deliver(self, rid, nonce, status, body, index=None):
         with self.lock:
             p = self.pending.get(rid)
         if not p or not hmac.compare_digest(p.nonce, nonce or ""):
             return 404, {"ok": False, "error": "unknown request"}
-        if not p.event.is_set():
+        if p.event.is_set():
+            return 200, {"ok": True}
+        with self.lock:
+            if p.event.is_set():
+                return 200, {"ok": True}
             p.reply = unquote_reply(body)
             p.status = status if status in ("reply", "dismissed", "option", "terminal") else "reply"
             p.index = index
@@ -367,6 +467,10 @@ def make_handler(bridge):
                 self.close_connection = True
                 return self._send(413, {"ok": False, "error": "body too large"})
             raw = self.rfile.read(n) if n else b""
+            if u.path.startswith("/_open/"):
+                q = urllib.parse.parse_qs(u.query)
+                code, obj = bridge.open(u.path[len("/_open/"):], q.get("k", [""])[0])
+                return self._send(code, obj)
             if u.path.startswith("/_reply/"):
                 q = urllib.parse.parse_qs(u.query)
                 try:
@@ -408,9 +512,31 @@ def make_handler(bridge):
     return Handler
 
 
-def serve(host, port, token, run=None):
+def make_presenter(importer=__import__, start=True):
+    """A Termux:GUI Presenter if the termuxgui package is importable, else None."""
+    try:
+        tg = importer("termuxgui")
+    except ImportError:
+        return None
+    p = Presenter(tg)
+    if start:
+        p.start()
+    return p
+
+
+def gui_python(env=os.environ, home=os.path.expanduser("~"), current=sys.executable, exists=os.path.exists):
+    """Interpreter to re-exec with when this one lacks termuxgui (None = stay)."""
+    if env.get("TNOTIFY_REEXEC"):
+        return None
+    for cand in (env.get("TNOTIFY_PYTHON"), os.path.join(home, ".venv", "bin", "python3")):
+        if cand and os.path.realpath(cand) != os.path.realpath(current) and cand != current and exists(cand):
+            return cand
+    return None
+
+
+def serve(host, port, token, run=None, presenter=None):
     httpd = ThreadingHTTPServer((host, port), BaseHTTPRequestHandler)
-    bridge = Bridge(token, httpd.server_address[1], run=run)
+    bridge = Bridge(token, httpd.server_address[1], run=run, presenter=presenter)
     httpd.RequestHandlerClass = make_handler(bridge)
     httpd.daemon_threads = True
     return httpd, bridge
@@ -422,13 +548,20 @@ def main():
                     help="bind address (default 127.0.0.1; use 0.0.0.0 for remote-IP mode)")
     ap.add_argument("--port", type=int, default=int(os.environ.get("TNOTIFY_PORT", "7878")))
     ap.add_argument("--print-token", action="store_true", help="print the token and exit")
+    ap.add_argument("--no-gui", action="store_true", help="never use Termux:GUI popups")
     a = ap.parse_args()
+    presenter = None if a.no_gui else make_presenter()
+    if presenter is None and not a.no_gui and not a.print_token:
+        py = gui_python()
+        if py:
+            os.execve(py, [py, os.path.abspath(__file__), *sys.argv[1:]], {**os.environ, "TNOTIFY_REEXEC": "1"})
     token = load_token()
     if a.print_token:
         print(token)
         return
-    httpd, _ = serve(a.host, a.port, token)
-    print(f"[tnotify] bridge {VERSION} listening on {a.host}:{httpd.server_address[1]}", file=sys.stderr)
+    httpd, _ = serve(a.host, a.port, token, presenter=presenter)
+    gui = "Termux:GUI popups" if presenter else "no Termux:GUI (termux-dialog fallback)"
+    print(f"[tnotify] bridge {VERSION} listening on {a.host}:{httpd.server_address[1]}, {gui}", file=sys.stderr)
     try:
         httpd.serve_forever(poll_interval=3600)
     except KeyboardInterrupt:
