@@ -5,6 +5,7 @@ Runs on the phone inside Termux. Standard library only. Idle cost is a blocked
 accept(); it never takes a wakelock and never polls.
 """
 import argparse
+import collections
 import hmac
 import json
 import os
@@ -25,6 +26,7 @@ DIALOG_WIDGETS = {"confirm", "text", "radio", "checkbox", "spinner", "date", "ti
 PRIORITIES = {"min", "low", "default", "high", "max"}
 MAX_BODY = 64 * 1024
 MODES = ("desk", "away", "silent")
+MAX_NOTES = 100  # plain notifications remembered for "tap to open"
 DEFAULT_MODE = "away"
 
 
@@ -157,6 +159,7 @@ class Bridge:
         self.token = token
         self.port = port
         self.pending = {}
+        self.notes = collections.OrderedDict()  # rid -> {nonce, title, text}
         self.lock = threading.Lock()
         self.run = run or self._run
 
@@ -182,8 +185,27 @@ class Bridge:
         return (200, {"ok": True}) if rc == 0 else (502, {"ok": False, "error": (err or "").strip() or f"exit {rc}"})
 
     # ---- actions -------------------------------------------------------
+    def remember_note(self, title, text):
+        rid, nonce = secrets.token_hex(8), secrets.token_urlsafe(16)
+        with self.lock:
+            self.notes[rid] = {"nonce": nonce, "title": title, "text": text}
+            while len(self.notes) > MAX_NOTES:
+                self.notes.popitem(last=False)
+        return rid, nonce
+
+    def _show_note(self, note):
+        if self._gui_ready():
+            try:
+                return self.presenter.info(None, note["title"], note["text"])
+            except Exception:
+                pass
+        self.run([which("termux-dialog"), "confirm", "-t", note["title"], "-i", note["text"]], timeout=600)
+
     def notify(self, d):
-        argv = [which("termux-notification"), "-t", s(d.get("title") or "Claude"), "-c", s(d.get("content"))]
+        title, content = s(d.get("title") or "Claude"), s(d.get("content"))
+        rid, nonce = self.remember_note(title, s(d.get("detail"), 8000) or content)
+        argv = [which("termux-notification"), "-t", title, "-c", content,
+                "--action", self._open_cb(rid, nonce)]
         if d.get("id"):
             argv += ["--id", s(d["id"], 100)]
         if d.get("priority") in PRIORITIES:
@@ -276,6 +298,10 @@ class Bridge:
         """Notification text tapped: show the popup (or the termux-dialog fallback)."""
         with self.lock:
             p = self.pending.get(rid)
+            note = self.notes.get(rid)
+        if note and hmac.compare_digest(note["nonce"], nonce or ""):
+            threading.Thread(target=self._show_note, args=(note,), daemon=True).start()
+            return 202, {"ok": True}
         if not p or not hmac.compare_digest(p.nonce, nonce or "") or not p.questions:
             return 404, {"ok": False, "error": "unknown request"}
         target = self._present_popup if self._gui_ready() else self._dialog_fallback

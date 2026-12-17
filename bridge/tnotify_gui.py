@@ -48,6 +48,7 @@ class Presenter:
         self._ui = threading.RLock()
         self._by_aid = {}
         self._by_rid = {}
+        self._infos = {}       # aid -> (activity, ok button id)
 
     # ---- connection ---------------------------------------------------
     def start(self):
@@ -125,7 +126,9 @@ class Presenter:
                 d.others[qi] = tg.EditText(act, "", root)
             row = tg.LinearLayout(act, root, vertical=False)
             d.send_id = tg.Button(act, "Send", row).id
-            d.terminal_id = tg.Button(act, "Terminal", row).id
+            # free-text questions mirror the notification's Reply/OK; choices offer Terminal
+            d.free = all(not q["options"] for q in questions)
+            d.terminal_id = tg.Button(act, "OK" if d.free else "Terminal", row).id
             self._by_aid[act.aid] = d
             self._by_rid[rid] = d
 
@@ -139,6 +142,21 @@ class Presenter:
             w = tg.WebView(act, root)
             w.setheight(200)
             w.loaduri(data_uri(o["html"]))
+
+    def info(self, rid, title, text):
+        """Popup showing a notification's full text with an OK button (no answer is collected)."""
+        conn = self.conn
+        if not self._ready.is_set() or conn is None:
+            raise NotReady("Termux:GUI not connected")
+        tg = self.tg
+        with self._ui:
+            act = tg.Activity(conn, dialog=True, canceloutside=True)
+            root = tg.LinearLayout(act, tg.NestedScrollView(act))
+            head = tg.TextView(act, title, root)
+            head.settextsize(18)
+            tg.TextView(act, text, root, selectabletext=True).settextsize(15)
+            ok = tg.Button(act, "OK", root)
+            self._infos[act.aid] = (act, ok.id)
 
     def close(self, rid):
         """Close a popup because the question was answered elsewhere; nothing is delivered."""
@@ -174,6 +192,19 @@ class Presenter:
     def _dispatch(self, ev):
         v = ev.value or {}
         with self._ui:
+            info = self._infos.get(v.get("aid"))
+        if info:
+            act, ok_id = info
+            if ev.type == self.tg.Event.destroy or (ev.type == self.tg.Event.click and v.get("id") == ok_id):
+                with self._ui:
+                    self._infos.pop(act.aid, None)
+                if ev.type == self.tg.Event.click:
+                    try:
+                        act.finish()
+                    except Exception:
+                        pass
+            return
+        with self._ui:
             d = self._by_aid.get(v.get("aid"))
         if not d or d.done:
             return
@@ -195,7 +226,7 @@ class Presenter:
             (d.checked[qi].add if v.get("set") else d.checked[qi].discard)(label)
             return
         if vid == d.terminal_id:
-            return self._finish(d, "terminal", {})
+            return self._finish(d, "dismissed" if d.free else "terminal", {})
         if vid == d.send_id:
             answers = self._collect(d)
             if answers is None:

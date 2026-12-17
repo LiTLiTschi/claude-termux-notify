@@ -60,18 +60,18 @@ def project_name(ev):
 
 
 def build(ev):
-    """Return (title, content), or None to skip."""
+    """Return (title, content[, detail]), or None to skip. detail is shown when the notification is tapped."""
     name = ev.get("hook_event_name")
     project = project_name(ev)
     if name == "Stop":
         if ev.get("stop_hook_active"):
             return None
         text = ev.get("last_assistant_message") or last_assistant_text(ev.get("transcript_path") or "")
-        return f"✅ Claude done · {project}", first_line(text) or "Finished, waiting for you."
+        return f"✅ Claude done · {project}", first_line(text) or "Finished, waiting for you.", (text or "").strip()[:8000]
     if name == "Notification":
         if ev.get("notification_type") == "idle_prompt":
             return None  # duplicates Stop
-        return f"⏳ Claude needs input · {project}", first_line(ev.get("message")) or "Waiting for input."
+        return f"⏳ Claude needs input · {project}", first_line(ev.get("message")) or "Waiting for input.", (ev.get("message") or "").strip()
     if name == "PreToolUse" and ev.get("tool_name") == "AskUserQuestion":
         qs = (ev.get("tool_input") or {}).get("questions") or []
         q = qs[0].get("question", "") if qs and isinstance(qs[0], dict) else ""
@@ -132,7 +132,8 @@ def main():
     if not msg:
         return
     nid = "claude-" + re.sub(r"[^A-Za-z0-9_.-]", "_", project_name(ev))[:60]
-    client.call("/notify", {"title": msg[0], "content": msg[1], "id": nid, "priority": "high"},
+    client.call("/notify", {"title": msg[0], "content": msg[1], "detail": msg[2] if len(msg) > 2 else "",
+                            "id": nid, "priority": "high"},
                 timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))
 
 

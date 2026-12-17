@@ -354,6 +354,7 @@ class FakePresenter:
         self.ready = ready
         self.shown = []
         self.closed = []
+        self.infos = []
         self.on_present = None
 
     def present(self, rid, questions, deliver):
@@ -365,6 +366,11 @@ class FakePresenter:
 
     def close(self, rid):
         self.closed.append(rid)
+
+    def info(self, rid, title, text):
+        if not self.ready:
+            raise bridge_mod.NotReady("no")
+        self.infos.append((title, text))
 
 
 def answer_later(status, answers):
@@ -417,6 +423,29 @@ class PopupTests(ChooseTests):
         self.presenter.on_present = answer_later("terminal", {})
         self.assertEqual(self.choose([q("A?", ["1", "2"])])["status"], "terminal")
 
+    def test_tapping_plain_notification_opens_full_text_popup(self):
+        self.cli("notify", "short", "-t", "Build")
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertIn("--action", argv)
+        press(argv, "--action")
+        deadline = time.time() + 5
+        while not self.presenter.infos and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.presenter.infos, [("Build", "short")])
+
+    def test_notify_detail_shown_in_popup(self):
+        self.raw("/notify", json.dumps({"title": "T", "content": "first", "detail": "first\nall the rest"}).encode())
+        press(self.wait_calls(1, "termux-notification")[0], "--action")
+        deadline = time.time() + 5
+        while not self.presenter.infos and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.presenter.infos, [("T", "first\nall the rest")])
+
+    def test_old_plain_notifications_are_forgotten(self):
+        for i in range(bridge_mod.MAX_NOTES + 5):
+            self.bridge.remember_note("t", str(i))
+        self.assertEqual(len(self.bridge.notes), bridge_mod.MAX_NOTES)
+
     def test_open_with_bad_nonce(self):
         self.assertEqual(self.raw("/_open/abc?k=bad", b"", token=None), 404)
 
@@ -429,6 +458,12 @@ class PopupTests(ChooseTests):
 
 class DialogFallbackTests(ChooseTests):
     """No Termux:GUI: tapping the notification falls back to termux-dialog."""
+
+    def test_plain_notification_tap_shows_confirm_dialog(self):
+        self.cli("notify", "hello there", "-t", "Hi")
+        press(self.wait_calls(1, "termux-notification")[0], "--action")
+        dialog = self.wait_calls(1, "termux-dialog")[0]
+        self.assertEqual(dialog[1:], ["confirm", "-t", "Hi", "-i", "hello there"])
 
     def test_tap_opens_radio_dialog(self):
         self.runner.dialog_out = '{"code":-1,"text":"3","index":2}'
@@ -497,10 +532,20 @@ class SlashCommandTests(Base):
 
 class HookTests(Base):
     def test_build_stop(self):
-        t, c = hook.build({"hook_event_name": "Stop", "cwd": "/x/proj",
-                           "last_assistant_message": "\n**Done** fixing tests.\nmore"})
+        t, c, detail = hook.build({"hook_event_name": "Stop", "cwd": "/x/proj",
+                                   "last_assistant_message": "\n**Done** fixing tests.\nmore"})
         self.assertEqual(t, "✅ Claude done · proj")
         self.assertEqual(c, "Done fixing tests.")
+        self.assertEqual(detail, "**Done** fixing tests.\nmore")
+
+    def test_stop_hook_sends_full_message_as_detail(self):
+        msg = "Done fixing tests.\n\nDetails: 3 files changed."
+        p = self.run_hook({"hook_event_name": "Stop", "cwd": "/p", "last_assistant_message": msg})
+        self.assertEqual(p.returncode, 0)
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertIn("Done fixing tests.", argv)
+        nid = [k for k, v in self.bridge.notes.items()][-1]
+        self.assertEqual(self.bridge.notes[nid]["text"], msg)
 
     def test_build_stop_transcript_fallback(self):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:

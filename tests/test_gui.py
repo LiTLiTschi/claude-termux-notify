@@ -164,6 +164,26 @@ class PresenterTests(unittest.TestCase):
         self.assertTrue(self.p.wait_ready(5))
 
 
+class InfoAndFreeTextTests(PresenterTests):
+    def test_info_popup_shows_full_text_and_ok_closes(self):
+        self.p.info("n1", "✅ Claude done · proj", "line one\nline two")
+        act = self.c.activities[-1]
+        self.assertIsNotNone(self.find(act, tg.TextView, "✅ Claude done · proj"))
+        self.assertIsNotNone(self.find(act, tg.TextView, "line one\nline two"))
+        self.click(act, self.find(act, tg.Button, "OK"))
+        deadline = time.time() + 5
+        while not act.finished and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(act.finished)
+
+    def test_free_text_popup_mirrors_reply_and_ok(self):
+        d, act = self.show([{"question": "Which branch?", "header": "", "multiSelect": False, "options": []}])
+        self.assertTrue(any(type(v) is tg.Button and v.text == "OK" for v in act.views))
+        self.assertFalse(any(type(v) is tg.Button and v.text == "Terminal" for v in act.views))
+        self.click(act, self.find(act, tg.Button, "OK"))
+        self.assertEqual(d.wait(), [("dismissed", {})])
+
+
 class StartupTests(unittest.TestCase):
     def test_retries_until_plugin_reachable(self):
         tg.Connection.instances.clear()
