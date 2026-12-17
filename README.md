@@ -28,6 +28,13 @@ If you tap **Terminal**, don't answer in time (10 min by default), or the phone 
 
 ## Phone setup (Termux)
 
+One-liner: it checks what is already installed, asks y/n for every change, and adds autostart only to your login shell's config (`.bashrc` or `.zshrc`):
+```bash
+curl -fsSL https://raw.githubusercontent.com/LiTLiTschi/claude-termux-notify/main/install.sh | bash
+```
+It sets up the phone only; the plugin itself is installed in Claude Code on the machine that runs it (see below). Manual steps:
+
+
 1. Install **Termux:API** and **Termux:GUI**, from the same source as Termux (F-Droid or GitHub). Optionally install **Termux:Widget** too. Then run:
    ```bash
    pkg install termux-api python curl

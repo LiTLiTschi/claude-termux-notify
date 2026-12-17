@@ -47,8 +47,9 @@ class InstallerTests(unittest.TestCase):
         with open(self.log) as f:
             return f.read()
 
-    def run_install(self, answers=None, *args):
-        env = dict(os.environ, HOME=self.home, PATH=self.bin + ":/usr/bin:/bin:" + os.environ["PATH"])
+    def run_install(self, answers=None, *args, shell="/data/data/com.termux/files/usr/bin/bash"):
+        env = dict(os.environ, HOME=self.home, PATH=self.bin + ":/usr/bin:/bin:" + os.environ["PATH"],
+                   SHELL=shell)
         env.pop("TNOTIFY_CONFIG_DIR", None)
         if answers is not None:
             f = tempfile.NamedTemporaryFile("w", delete=False)
@@ -66,14 +67,14 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("pkg install -y termux-api python curl git", calls)
         self.assertIn("venv-python3 -m pip install", calls)
         self.assertIn("termuxgui", calls)
-        for rc in (".bashrc", ".zshrc"):
-            text = self.rc(rc)
-            self.assertEqual(text.count(START), 1, rc)
-            self.assertIn(os.path.join(ROOT, "bridge", "tnotify-bridge.py"), text)
+        text = self.rc(".bashrc")
+        self.assertEqual(text.count(START), 1)
+        self.assertIn(os.path.join(ROOT, "bridge", "tnotify-bridge.py"), text)
+        self.assertNotIn(START, self.rc(".zshrc"), "bash user: .zshrc must stay untouched")
+        self.assertIn("login shell: bash", out)
         self.assertIn("# " + OLD, self.rc(".bashrc"))
         self.assertTrue(os.path.exists(os.path.join(self.home, ".shortcuts", "tasks", "Claude · Away")))
         self.assertIn("python3 " + os.path.join(ROOT, "bridge", "tnotify-bridge.py"), calls)
-        self.assertIn("claude-termux-notify@claude-termux-notify", out)
 
     def test_all_no_changes_nothing(self):
         before = (self.rc(".bashrc"), self.rc(".zshrc"))
@@ -87,7 +88,33 @@ class InstallerTests(unittest.TestCase):
         self.run_install(["y"] * 8)
         self.assertEqual(self.rc(".bashrc").count(START), 1)
         self.assertEqual(self.rc(".bashrc").count(END), 1)
+        self.assertNotIn(START, self.rc(".zshrc"))
+
+    def test_zsh_user_gets_zshrc_only(self):
+        out = self.run_install(["y"] * 8, shell="/data/data/com.termux/files/usr/bin/zsh")
+        self.assertIn("login shell: zsh", out)
         self.assertEqual(self.rc(".zshrc").count(START), 1)
+        self.assertNotIn(START, self.rc(".bashrc"))
+
+    def test_zsh_user_without_zshrc_gets_one_created(self):
+        os.unlink(os.path.join(self.home, ".zshrc"))
+        self.run_install(["y"] * 8, shell="/bin/zsh")
+        self.assertEqual(self.rc(".zshrc").count(START), 1)
+
+    def test_termux_shell_link_wins_over_SHELL(self):
+        os.makedirs(os.path.join(self.home, ".termux"))
+        os.symlink("/data/data/com.termux/files/usr/bin/zsh", os.path.join(self.home, ".termux", "shell"))
+        out = self.run_install(["y"] * 8, shell="/data/data/com.termux/files/usr/bin/bash")
+        self.assertIn("login shell: zsh", out)
+        self.assertEqual(self.rc(".zshrc").count(START), 1)
+        self.assertNotIn(START, self.rc(".bashrc"))
+
+    def test_unsupported_shell_prints_manual_line(self):
+        before = (self.rc(".bashrc"), self.rc(".zshrc"))
+        out = self.run_install(["y"] * 8, shell="/usr/bin/fish")
+        self.assertIn("login shell: fish", out)
+        self.assertIn("tnotify-bridge.py", out)
+        self.assertEqual((self.rc(".bashrc").replace("# " + OLD, OLD), self.rc(".zshrc")), before)
 
     def test_autostart_block_is_valid_shell(self):
         self.run_install(["y"] * 8)
@@ -99,12 +126,18 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.rc(".bashrc").count(START), 1)
         self.assertIn("pkg install", self.calls())
 
-    def test_existing_claude_cli_installs_plugin(self):
+    def test_never_touches_claude_code_on_the_phone(self):
         self.fake("claude")
-        self.run_install(["y"] * 8)
-        calls = self.calls()
-        self.assertIn("claude plugin marketplace add LiTLiTschi/claude-termux-notify", calls)
-        self.assertIn("claude plugin install claude-termux-notify@claude-termux-notify", calls)
+        out = self.run_install(["y"] * 8)
+        self.assertNotIn("claude ", self.calls())
+        self.assertNotIn("Install the Claude Code plugin", out)
+
+    def test_prints_dev_machine_instructions(self):
+        out = self.run_install(["y"] * 8)
+        self.assertIn("On the machine running Claude Code", out)
+        self.assertIn("/plugin install claude-termux-notify@claude-termux-notify", out)
+        self.assertIn("TNOTIFY_URL=", out)
+        self.assertIn("--print-token", out)
 
     def test_venv_without_pip_uses_uv(self):
         venv_py = os.path.join(self.home, ".venv", "bin", "python3")
@@ -122,7 +155,7 @@ class InstallerTests(unittest.TestCase):
             p = subprocess.run(["bash", "-s", "--", "--yes"], stdin=f, env=env,
                                capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("Done.", p.stdout)
+        self.assertIn("Phone side done.", p.stdout)
         self.assertEqual(self.rc(".bashrc").count(START), 1)
 
     def test_existing_dependencies_are_not_reinstalled(self):

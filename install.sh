@@ -119,15 +119,26 @@ install_block() { # rc file
   cat "$tmp" > "$rc" && rm -f "$tmp"
   ok "autostart added to $rc"
 }
-for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
-  if [ "$rc" = "$HOME/.zshrc" ] && [ ! -f "$rc" ]; then continue; fi
-  if ask "Start the bridge automatically from $(basename "$rc")?" y; then
-    install_block "$rc"
-  fi
-  if [ -f "$rc" ] && awk -v s="$MARK_START" -v e="$MARK_END" '$0==s{skip=1} !skip && /tnotify-bridge\.py/ && !/^[[:space:]]*#/{f=1} $0==e{skip=0} END{exit !f}' "$rc"; then
+# Login shell: Termux sets it with chsh as the link ~/.termux/shell, else $SHELL.
+login_shell=""
+[ -L "$HOME/.termux/shell" ] && login_shell=$(readlink "$HOME/.termux/shell")
+[ -n "$login_shell" ] || login_shell="${SHELL:-bash}"
+login_shell=$(basename "$login_shell")
+ok "login shell: $login_shell"
+case "$login_shell" in
+  bash) rc="$HOME/.bashrc" ;;
+  zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+  *) rc="" ;;
+esac
+if [ -z "$rc" ]; then
+  ok "no automatic autostart for $login_shell; add this to its startup file yourself:"
+  ok "  pgrep -f tnotify-bridge.py >/dev/null || python3 $BRIDGE >> ~/.config/tnotify/bridge.log 2>&1 &"
+elif ask "Start the bridge automatically from $(basename "$rc")?" y; then
+  install_block "$rc"
+  if awk -v s="$MARK_START" -v e="$MARK_END" '$0==s{skip=1} !skip && /tnotify-bridge\.py/ && !/^[[:space:]]*#/{f=1} $0==e{skip=0} END{exit !f}' "$rc"; then
     ok "note: $rc has another tnotify-bridge.py line outside the managed block; remove it to avoid starting twice."
   fi
-done
+fi
 
 # --- 6. widgets ---------------------------------------------------------------
 if ask "Install Termux:Widget buttons (At desk / Away / Silent / Restart bridge)?" y; then
@@ -144,22 +155,21 @@ if ask "Start (or restart) the bridge now?" y; then
   ok "bridge started; log: ~/.config/tnotify/bridge.log"
 fi
 
-# --- 8. Claude Code plugin ----------------------------------------------------
-if command -v claude >/dev/null 2>&1; then
-  if ask "Install the Claude Code plugin now?" y; then
-    claude plugin marketplace add LiTLiTschi/claude-termux-notify </dev/null || ok "marketplace add failed"
-    claude plugin install claude-termux-notify@claude-termux-notify </dev/null || ok "plugin install failed"
-  fi
-fi
-
+# --- 8. next steps (Claude Code itself runs elsewhere) ----------------------
 cat <<EOF
 
-Done. In Claude Code (if not installed above):
+Phone side done.
+Modes: /tdesk /taway /tsilent in Claude Code, or the widgets.   Check: python3 $DIR/bin/tnotify health
+
+On the machine running Claude Code:
   /plugin marketplace add LiTLiTschi/claude-termux-notify
   /plugin install claude-termux-notify@claude-termux-notify
-Modes: /tdesk  /taway  /tsilent      Check: python3 $DIR/bin/tnotify health
-Claude on another machine? Token: python3 $BRIDGE --print-token
+and create ~/.config/tnotify/config there with
+  TNOTIFY_URL=http://127.0.0.1:7878        (reverse SSH: run bridge/tnotify-tunnel.sh user@server here)
+  TNOTIFY_TOKEN=<output of: python3 $BRIDGE --print-token>
+(Claude Code running on this phone itself needs no config.)
 EOF
+
 }
 
 main "$@"
