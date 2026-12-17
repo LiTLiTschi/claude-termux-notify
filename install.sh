@@ -5,6 +5,9 @@
 # Env: TNOTIFY_DIR (clone target, default ~/claude-termux-notify), TNOTIFY_VENV (default ~/.venv)
 set -u
 
+# Everything runs inside main(), which is called on the last line: with `curl | bash`
+# bash then has read the whole script before any command can consume stdin.
+main() {
 REPO_URL="https://github.com/LiTLiTschi/claude-termux-notify"
 MARK_START="# >>> claude-termux-notify >>>"
 MARK_END="# <<< claude-termux-notify <<<"
@@ -40,8 +43,17 @@ ask() { # ask "question" default(y|n) -> 0 for yes
 
 # --- 1. packages --------------------------------------------------------------
 say "claude-termux-notify installer"
-if ask "Install/update Termux packages (termux-api python curl git)?" y; then
-  pkg install -y termux-api python curl git
+missing=""
+for p in termux-api python curl git; do
+  dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"
+done
+missing="${missing# }"
+if [ -z "$missing" ]; then
+  ok "packages already installed: termux-api python curl git"
+elif ask "Install missing Termux packages ($missing)?" y; then
+  # stdin from /dev/null and keep existing config files: never prompt, never eat the script
+  pkg install -y $missing </dev/null -o Dpkg::Options::=--force-confold 2>&1 \
+    || pkg install -y $missing </dev/null
 fi
 ok "Also install the Termux:API and Termux:GUI apps (same source as Termux: F-Droid or GitHub)."
 
@@ -54,7 +66,7 @@ else
   if [ -d "$DIR/.git" ]; then
     say "Updating $DIR"; git -C "$DIR" pull --ff-only || ok "update failed; using existing checkout"
   else
-    say "Cloning into $DIR"; git clone --depth 1 "$REPO_URL" "$DIR" || { echo "clone failed" >&2; exit 1; }
+    say "Cloning into $DIR"; git clone --depth 1 "$REPO_URL" "$DIR" </dev/null || { echo "clone failed" >&2; exit 1; }
   fi
 fi
 BRIDGE="$DIR/bridge/tnotify-bridge.py"
@@ -62,12 +74,14 @@ ok "code: $DIR"
 
 # --- 3. native popups ---------------------------------------------------------
 VENV="${TNOTIFY_VENV:-$HOME/.venv}"
-if ask "Enable native popups (Python venv $VENV with termuxgui)?" y; then
-  [ -x "$VENV/bin/python3" ] || python3 -m venv "$VENV"
+if [ -x "$VENV/bin/python3" ] && "$VENV/bin/python3" -c "import termuxgui" </dev/null >/dev/null 2>&1; then
+  ok "native popups: termuxgui already installed in $VENV"
+elif ask "Enable native popups (Python venv $VENV with termuxgui)?" y; then
+  [ -x "$VENV/bin/python3" ] || python3 -m venv "$VENV" </dev/null
   if "$VENV/bin/python3" -m pip --version >/dev/null 2>&1; then
-    "$VENV/bin/python3" -m pip install --upgrade termuxgui || ok "pip install failed; popups fall back to termux-dialog"
+    "$VENV/bin/python3" -m pip install --upgrade termuxgui </dev/null || ok "pip install failed; popups fall back to termux-dialog"
   elif command -v uv >/dev/null 2>&1; then
-    uv pip install --python "$VENV/bin/python3" --upgrade termuxgui || ok "uv install failed; popups fall back to termux-dialog"
+    uv pip install --python "$VENV/bin/python3" --upgrade termuxgui </dev/null || ok "uv install failed; popups fall back to termux-dialog"
   else
     ok "no pip in $VENV and no uv; install termuxgui yourself (popups fall back to termux-dialog)"
   fi
@@ -117,7 +131,7 @@ done
 
 # --- 6. widgets ---------------------------------------------------------------
 if ask "Install Termux:Widget buttons (At desk / Away / Silent / Restart bridge)?" y; then
-  sh "$DIR/bridge/install-widgets.sh"
+  sh "$DIR/bridge/install-widgets.sh" </dev/null
 fi
 
 # --- 7. start -----------------------------------------------------------------
@@ -126,15 +140,15 @@ if ask "Start (or restart) the bridge now?" y; then
     pkill -f tnotify-bridge.py; sleep 1
   fi
   mkdir -p "$HOME/.config/tnotify"
-  (python3 "$BRIDGE" >> "$HOME/.config/tnotify/bridge.log" 2>&1 &)
+  (python3 "$BRIDGE" </dev/null >> "$HOME/.config/tnotify/bridge.log" 2>&1 &)
   ok "bridge started; log: ~/.config/tnotify/bridge.log"
 fi
 
 # --- 8. Claude Code plugin ----------------------------------------------------
 if command -v claude >/dev/null 2>&1; then
   if ask "Install the Claude Code plugin now?" y; then
-    claude plugin marketplace add LiTLiTschi/claude-termux-notify || ok "marketplace add failed"
-    claude plugin install claude-termux-notify@claude-termux-notify || ok "plugin install failed"
+    claude plugin marketplace add LiTLiTschi/claude-termux-notify </dev/null || ok "marketplace add failed"
+    claude plugin install claude-termux-notify@claude-termux-notify </dev/null || ok "plugin install failed"
   fi
 fi
 
@@ -146,3 +160,6 @@ Done. In Claude Code (if not installed above):
 Modes: /tdesk  /taway  /tsilent      Check: python3 $DIR/bin/tnotify health
 Claude on another machine? Token: python3 $BRIDGE --print-token
 EOF
+}
+
+main "$@"

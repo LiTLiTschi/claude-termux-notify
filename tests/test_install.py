@@ -14,14 +14,15 @@ class InstallerTests(unittest.TestCase):
         self.home = tempfile.mkdtemp()
         self.bin = tempfile.mkdtemp()
         self.log = os.path.join(self.home, "calls.log")
-        for name in ("pkg", "python3", "termux-toast", "pgrep"):
-            self.fake(name, "exit 1" if name == "pgrep" else "exit 0")
+        for name in ("pkg", "python3", "termux-toast", "pgrep", "dpkg"):
+            self.fake(name, "exit 1" if name in ("pgrep", "dpkg") else "exit 0")
         venv = os.path.join(self.home, ".venv", "bin")
         os.makedirs(venv)
         for name in ("pip", "python3"):
             path = os.path.join(venv, name)
             with open(path, "w") as f:
-                f.write(f"#!/bin/sh\necho \"venv-{name} $*\" >> {self.log}\n")
+                # "python3 -c 'import termuxgui'" fails: termuxgui not installed yet
+                f.write(f"#!/bin/sh\necho \"venv-{name} $*\" >> {self.log}\n[ \"$1\" = -c ] && exit 1\nexit 0\n")
             os.chmod(path, 0o755)
         self.write_rc(".bashrc", f"export A=1\n{OLD}\nalias x=y\n")
         self.write_rc(".zshrc", "export Z=1\n")
@@ -109,10 +110,38 @@ class InstallerTests(unittest.TestCase):
         venv_py = os.path.join(self.home, ".venv", "bin", "python3")
         with open(venv_py, "w") as f:
             f.write(f"#!/bin/sh\necho \"venv-python3 $*\" >> {self.log}\n"
-                    "[ \"$1 $2\" = \"-m pip\" ] && exit 1\nexit 0\n")
+                    "[ \"$1 $2\" = \"-m pip\" ] && exit 1\n[ \"$1\" = -c ] && exit 1\nexit 0\n")
         self.fake("uv")
         self.run_install(["y"] * 8)
         self.assertIn("uv pip install --python " + venv_py + " --upgrade termuxgui", self.calls())
+
+    def test_piped_through_bash_survives_commands_reading_stdin(self):
+        self.fake("pkg", "cat > /dev/null")  # like dpkg's conffile prompt eating the script
+        env = dict(os.environ, HOME=self.home, PATH=self.bin + ":/usr/bin:/bin:" + os.environ["PATH"])
+        with open(INSTALL) as f:
+            p = subprocess.run(["bash", "-s", "--", "--yes"], stdin=f, env=env,
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Done.", p.stdout)
+        self.assertEqual(self.rc(".bashrc").count(START), 1)
+
+    def test_existing_dependencies_are_not_reinstalled(self):
+        self.fake("dpkg", "exit 0")
+        venv_py = os.path.join(self.home, ".venv", "bin", "python3")
+        with open(venv_py, "w") as f:
+            f.write(f"#!/bin/sh\necho \"venv-python3 $*\" >> {self.log}\nexit 0\n")
+        out = self.run_install(["y"] * 6)  # no package or popup prompt
+        calls = self.calls()
+        self.assertNotIn("pkg install", calls)
+        self.assertNotIn("pip install", calls)
+        self.assertIn("already installed", out)
+        self.assertEqual(self.rc(".bashrc").count(START), 1)
+
+    def test_only_missing_packages_installed(self):
+        self.fake("dpkg", '[ "$2" = git ] && exit 1\nexit 0')
+        self.run_install(["y"] * 8)
+        self.assertRegex(self.calls(), r"pkg install -y git( -o|\n)")
+        self.assertNotIn("termux-api -o", self.calls())
 
     def test_running_bridge_is_restarted_not_duplicated(self):
         self.fake("pgrep", "exit 0")
