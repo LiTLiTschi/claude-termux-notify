@@ -1,40 +1,52 @@
 # claude-termux-notify
 
-A Claude Code plugin that talks to your Android phone through
-[Termux:API](https://wiki.termux.com/wiki/Termux:API):
+A Claude Code plugin that talks to you through your Android phone with
+[Termux:API](https://github.com/termux/termux-api) and [Termux:GUI](https://github.com/termux/termux-gui):
 
-- **Hooks:** a notification when Claude finishes a turn, needs input, or asks a question. Notify only, never blocks.
-- **Skill + `tnotify` CLI:** Claude can notify you, ask you something and get your reply, or show a `termux-dialog`.
-- **Three transports:** localhost, remote IP, or a reverse SSH tunnel opened from the phone.
+- **Notifications** when Claude finishes or needs input.
+- **AskUserQuestion answered on the phone**, as option buttons in a notification or as a native popup.
+- **Popups** that show descriptions, preview text and **HTML mockups**, for design choices.
+- **Three modes:** `/tdesk` opens a popup right away, `/taway` sends a notification, `/tsilent` turns everything off. You can also switch them from Termux:Widget buttons.
+- **Three ways to connect:** localhost, a remote IP, or a reverse SSH tunnel opened from the phone.
 
 ```
-Claude Code ──HTTP + token──▶ tnotify-bridge.py (phone, :7878) ──▶ termux-notification / termux-dialog
-     ▲                                     │
-     └────── reply ◀── curl 127.0.0.1 ◀────┘  (notification buttons)
+Claude Code ──hooks / tnotify──HTTP+token──▶ tnotify-bridge (phone :7878) ──▶ notification / Termux:GUI popup
+     ▲                                              │
+     └────────────── answer ◀───────────────────────┘
 ```
+
+## Modes
+
+| Mode | Questions from Claude | "Done / needs input" pings |
+|---|---|---|
+| **desk** (`/tdesk`) | A popup opens on the phone right away | yes |
+| **away** (`/taway`, default) | A notification: up to 3 option buttons, `Other…` for typing; tap the text for the full popup | yes |
+| **silent** (`/tsilent`) | Terminal only; all hooks off | no |
+
+The mode is stored on the phone (``/.config/tnotify/mode`), so it also applies when Claude runs on a server.
+If you tap **Terminal**, don't answer in time (10 min by default), or the phone can't be reached, the question shows in the terminal as usual.
 
 ## Phone setup (Termux)
 
-1. Install the **Termux:API** app (from the same source as Termux: F-Droid or GitHub), then:
+1. Install **Termux:API** and **Termux:GUI**, from the same source as Termux (F-Droid or GitHub). Optionally install **Termux:Widget** too. Then run:
    ```bash
    pkg install termux-api python curl
+   python3 -m venv `/.venv && `/.venv/bin/pip install termuxgui   # native popups
    git clone https://github.com/LiTLiTschi/claude-termux-notify `/claude-termux-notify
    ```
-2. Start the bridge. The first start generates a token in ``/.config/tnotify/token`:
+2. Start the bridge. The first start creates a token in ``/.config/tnotify/token`:
    ```bash
-   python3 `/claude-termux-notify/bridge/tnotify-bridge.py &          # localhost only
-   python3 `/claude-termux-notify/bridge/tnotify-bridge.py --print-token
+   python3 `/claude-termux-notify/bridge/tnotify-bridge.py >> `/.config/tnotify/bridge.log 2>&1 &
    ```
-   To start it automatically, add the first line to ``/.bashrc`, or use the
-   [termux-services](https://wiki.termux.com/wiki/Termux-services) unit in `bridge/sv/`.
+   If the current Python lacks `termuxgui`, the bridge restarts itself with `$TNOTIFY_PYTHON` or ``/.venv/bin/python3`.
+   Without `termuxgui`, tapping a notification falls back to `termux-dialog`, and desk mode behaves like away mode.
+   To start it automatically, add that line to ``/.bashrc` inside an `if ! pgrep -f tnotify-bridge.py` check.
+3. Optional widgets: run `sh `/claude-termux-notify/bridge/install-widgets.sh`, then add the Termux:Widget widget.
+   This gives you **Claude · At desk / Away / Silent / Restart bridge** buttons.
 
-The bridge uses the Python standard library only. When idle it just waits in `accept()`, with no
-polling and no wakelock. If Android pauses Termux in Doze, requests wait until the phone wakes up.
-`termux-wake-lock` prevents that, but it costs battery.
+**Battery:** when idle, the bridge waits in `accept()` and does nothing else: no polling and no wakelock. The one Termux:GUI connection is opened once at startup. That can take about 10 s on Termux 0.118, but after that popups appear in under a second.
 
-> **Replace old `nc` + `eval` bridges.** A loop like `CMD=$(nc -l -p 7878); eval "$CMD"` listens
-> on every interface and runs whatever anyone sends it. Remove it from ``/.bashrc` and kill it
-> before starting this bridge, which also uses port 7878.
+> **Replace old `nc` + `eval` bridges.** A loop like `CMD=$(nc -l -p 7878); eval "$CMD"` runs whatever anyone sends it.
 
 ## Claude side
 
@@ -42,67 +54,64 @@ polling and no wakelock. If Android pauses Termux in Doze, requests wait until t
 /plugin marketplace add LiTLiTschi/claude-termux-notify
 /plugin install claude-termux-notify@claude-termux-notify
 ```
-Optionally put the CLI on PATH: `ln -s <plugin dir>/bin/tnotify `/.local/bin/tnotify`.
-
-Configure in ``/.config/tnotify/config`, or with environment variables of the same name:
+If Claude runs on the phone itself, there's nothing to configure. On another machine, create ``/.config/tnotify/config`
+(or set environment variables with the same names):
 ```
 TNOTIFY_URL=http://127.0.0.1:7878
-TNOTIFY_TOKEN=<token from the phone>
+TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 ```
-When Claude runs on the phone itself, no config is needed, because the client reads the same token file.
 
-### Transport modes
-
-| Mode | Phone | Claude host |
+| Connection | Phone | Claude host |
 |---|---|---|
-| localhost | `tnotify-bridge.py` | defaults |
-| remote IP | `tnotify-bridge.py --host 0.0.0.0` | `TNOTIFY_URL=http://<phone-ip>:7878` |
-| reverse SSH | bridge **and** `bridge/tnotify-tunnel.sh user@server` | `TNOTIFY_URL=http://127.0.0.1:7878` |
+| localhost | bridge | defaults |
+| remote IP | bridge `--host 0.0.0.0` | `TNOTIFY_URL=http://<phone-ip>:7878` (trusted LAN/VPN only: plain HTTP) |
+| reverse SSH | bridge + `bridge/tnotify-tunnel.sh user@server` | `TNOTIFY_URL=http://127.0.0.1:7878` |
 
-Remote-IP mode is plain HTTP, so use it only on a trusted LAN or VPN such as Tailscale. Reverse SSH
-encrypts the traffic and needs no open port on the phone. The tunnel script reconnects with backoff
-and sends a keepalive every 60 s. It needs key-based SSH login (`BatchMode=yes`). Use
-`TNOTIFY_REMOTE_PORT` if 7878 is taken on the server.
+## Commands
 
-To check it works, run `tnotify health`, then `tnotify ask "Hello?"`.
+**Slash commands:** `/tdesk`, `/taway`, `/tsilent`.
 
-## CLI
+**`tnotify` CLI** (`bin/tnotify`; exit code 2 means the bridge can't be reached or rejected the token):
 
-```
-tnotify health
-tnotify notify "Build passed" [-t Title] [-i id] [--priority high] [--sound] [--vibrate]
-tnotify ask "Which branch?" [--timeout 600]         # prints reply / (dismissed) / (timeout)
-tnotify dialog confirm "Deploy?"                    # yes / no / (cancelled) / (timeout)
-tnotify dialog radio "Env" --values dev,staging,prod
-tnotify toast "hi" | vibrate [-d ms] | remove <id>
-```
-Exit code 2 means the bridge is unreachable or rejected the token.
+| Command | What it does |
+|---|---|
+| `tnotify health` | Check the bridge |
+| `tnotify mode [desk\|away\|silent]` | Show or set the mode |
+| `tnotify notify "text" [-t title] [--priority high] [--sound] [--vibrate]` | Status notification |
+| `tnotify ask "question" [--timeout 600]` | Free-text answer |
+| `tnotify choose "question" "Label=description" … [--multi] [--html "Label=mock.html"]` | Pick an option (HTML mockups appear in the popup) |
+| `tnotify dialog confirm\|text\|radio\|… "title" [--values a,b]` | Plain `termux-dialog` |
+| `tnotify toast "text"` · `vibrate` · `remove <id>` | Helpers |
+
+**On the phone:** `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--print-token]`, `bridge/tnotify-tunnel.sh user@server`,
+`bridge/install-widgets.sh`.
 
 ## Hooks
 
-| Event | Notification |
+| Event | Behaviour (all are skipped in silent mode) |
 |---|---|
-| `Stop` | ✅ Claude done · *project*, plus the first line of the last reply |
-| `Notification` (except `idle_prompt`) | ⏳ Claude needs input · *project* |
-| `PreToolUse` for `AskUserQuestion` | ❓ Claude asks · *project*, plus the question |
+| `PermissionRequest` for `AskUserQuestion` | Asks on the phone and fills in Claude's answers; otherwise the terminal dialog shows |
+| `UserPromptSubmit` | Tells Claude the current mode and the `tnotify` commands |
+| `Stop` | ✅ Claude done · *project*, plus the first line of the reply |
+| `Notification` (except idle) | ⏳ Claude needs input · *project* |
 
-Each project reuses one notification ID, so a new notification replaces the old one. Hooks time out
-after 3 s and fail silently. Set `TNOTIFY_HOOKS=0` to disable them.
+Set `TNOTIFY_HOOKS=0` to disable the hooks, and `TNOTIFY_QUESTION_TIMEOUT` (seconds) to change how long a question waits.
 
 ## Bridge API
 
-Every request needs `Authorization: Bearer <token>`, and bodies are JSON:
-`GET /health`, `POST /notify {title,content,id?,priority?,sound?,vibrate?}`,
-`POST /ask {title,content,id?,timeout?}`, `POST /dialog {widget,title,hint?,values?,multiline?,timeout?}`,
-`POST /toast {text}`, `POST /vibrate {duration_ms}`, `POST /remove {id}`.
-Commands run as argument lists, never through a shell. `/notify`, `/toast`, `/vibrate` and `/remove` answer `202` at once and call Termux:API in the background, because a Termux:API call can take several seconds. Notification buttons reply through
-`/_reply/<id>` with a one-time nonce, so the token never appears in notification actions.
+Every request needs `Authorization: Bearer <token>`, with JSON bodies. Endpoints: `GET /health`, `GET|POST /mode`, `POST /notify`,
+`POST /ask`, `POST /choose {questions:[{question, header, multiSelect, options:[{label, description, preview?, html?}]}], timeout}`
+→ `{status: answered|terminal|timeout|dismissed, answers}`, plus `/dialog`, `/toast`, `/vibrate` and `/remove`.
+Commands run as argument lists, never through a shell. Notification buttons reply through `/_reply` and `/_open`
+with one-time nonces, so the token never appears in a notification.
 
-## Tests
+## Development
 
 ```bash
-python3 -m unittest discover -s tests -v
+sh scripts/install-git-hooks.sh          # pre-commit secret scan
+python3 -m unittest discover -s tests    # full suite (also scans the repo for secrets)
 ```
+Secrets stay in ``/.config/tnotify/` and never go in the repo: `scripts/check_secrets.py` blocks commits that contain tokens or keys.
 
 ## License
 
