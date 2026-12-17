@@ -105,6 +105,15 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("claude plugin marketplace add LiTLiTschi/claude-termux-notify", calls)
         self.assertIn("claude plugin install claude-termux-notify@claude-termux-notify", calls)
 
+    def test_venv_without_pip_uses_uv(self):
+        venv_py = os.path.join(self.home, ".venv", "bin", "python3")
+        with open(venv_py, "w") as f:
+            f.write(f"#!/bin/sh\necho \"venv-python3 $*\" >> {self.log}\n"
+                    "[ \"$1 $2\" = \"-m pip\" ] && exit 1\nexit 0\n")
+        self.fake("uv")
+        self.run_install(["y"] * 8)
+        self.assertIn("uv pip install --python " + venv_py + " --upgrade termuxgui", self.calls())
+
     def test_running_bridge_is_restarted_not_duplicated(self):
         self.fake("pgrep", "exit 0")
         self.fake("pkill")

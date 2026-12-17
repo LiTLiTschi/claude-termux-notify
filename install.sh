@@ -64,7 +64,13 @@ ok "code: $DIR"
 VENV="${TNOTIFY_VENV:-$HOME/.venv}"
 if ask "Enable native popups (Python venv $VENV with termuxgui)?" y; then
   [ -x "$VENV/bin/python3" ] || python3 -m venv "$VENV"
-  "$VENV/bin/python3" -m pip install --upgrade termuxgui || ok "pip install failed; popups fall back to termux-dialog"
+  if "$VENV/bin/python3" -m pip --version >/dev/null 2>&1; then
+    "$VENV/bin/python3" -m pip install --upgrade termuxgui || ok "pip install failed; popups fall back to termux-dialog"
+  elif command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$VENV/bin/python3" --upgrade termuxgui || ok "uv install failed; popups fall back to termux-dialog"
+  else
+    ok "no pip in $VENV and no uv; install termuxgui yourself (popups fall back to termux-dialog)"
+  fi
 fi
 
 # --- 4. old insecure nc bridge ------------------------------------------------
