@@ -131,6 +131,25 @@ def plan_notification(questions, project="Claude"):
     return {"title": title, "content": "\n".join(lines).strip(), "buttons": buttons}
 
 
+def notification_defaults():
+    """Phone settings (tnotify config) applied to every notification: vibration and sound."""
+    vals = {}
+    try:
+        with open(os.path.join(CONFIG_DIR, "config")) as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                vals[k] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    extra = []
+    vib = vals.get("TNOTIFY_VIBRATE", "off")
+    if vib and vib != "off" and all(p.isdigit() for p in vib.split(",")):
+        extra += ["--vibrate", vib]
+    if vals.get("TNOTIFY_SOUND") == "on":
+        extra.append("--sound")
+    return extra
+
+
 def unquote_reply(body):
     """Undo Termux:API's direct-reply quoting: "text with \" inside" -> text with " inside."""
     if len(body) >= 2 and body[0] == '"' and body[-1] == '"':
@@ -210,11 +229,14 @@ class Bridge:
             argv += ["--id", s(d["id"], 100)]
         if d.get("priority") in PRIORITIES:
             argv += ["--priority", d["priority"]]
-        if d.get("sound"):
+        defaults = notification_defaults()
+        if d.get("sound") or "--sound" in defaults:
             argv += ["--sound"]
         if d.get("vibrate"):
             v = d["vibrate"]
             argv += ["--vibrate", s(v, 100) if isinstance(v, str) else "200,100,200"]
+        elif "--vibrate" in defaults:
+            argv += defaults[defaults.index("--vibrate"):defaults.index("--vibrate") + 2]
         return self.fire(argv)
 
     def _cb(self, rid, nonce, status, reply=False, index=None):
@@ -265,7 +287,7 @@ class Bridge:
                 popup = False
         try:
             if not popup:
-                argv = notification(rid, p, nid) + ["--action", self._open_cb(rid, p.nonce)]
+                argv = notification(rid, p, nid) + ["--action", self._open_cb(rid, p.nonce)] + notification_defaults()
                 rc, _, err = self.run(argv, timeout=60)
                 if rc != 0:
                     return "error", {"error": (err or "").strip() or f"exit {rc}"}, p

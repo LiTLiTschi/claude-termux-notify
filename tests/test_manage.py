@@ -1,0 +1,184 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CLI = os.path.join(ROOT, "bin", "tnotify")
+START, END = "# >>> claude-termux-notify >>>", "# <<< claude-termux-notify <<<"
+
+
+class ManageBase(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.cfg = os.path.join(self.home, ".config", "tnotify")
+        self.out = os.path.join(self.home, "argv")
+        os.makedirs(self.cfg)
+        bridge = os.path.join(self.home, "fake-bridge.py")
+        with open(bridge, "w") as f:
+            f.write("import sys, time, json, os\n"
+                    f"open({self.out + '.bridge'!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                    "time.sleep(60)\n")
+        tunnel = os.path.join(self.home, "fake-tunnel.sh")
+        with open(tunnel, "w") as f:
+            f.write(f'#!/bin/sh\necho "$* port=$TNOTIFY_PORT remote=$TNOTIFY_REMOTE_PORT" > {self.out}.tunnel\n'
+                    "sleep 60 & wait\n")
+        os.chmod(tunnel, 0o755)
+        with open(os.path.join(self.home, ".bashrc"), "w") as f:
+            f.write("export A=1\n")
+        self.env = dict(os.environ, HOME=self.home, TNOTIFY_CONFIG_DIR=self.cfg, SHELL="/usr/bin/bash",
+                        TNOTIFY_BRIDGE_SCRIPT=bridge, TNOTIFY_TUNNEL_SCRIPT=tunnel,
+                        TNOTIFY_URL="http://127.0.0.1:1")
+        self.env.pop("TNOTIFY_TOKEN", None)
+        self.addCleanup(lambda: self.tn("stop"))
+
+    def tn(self, *args, input=None):
+        return subprocess.run([sys.executable, CLI, *args], env=self.env, input=input,
+                              capture_output=True, text=True, timeout=30)
+
+    def wait_file(self, path):
+        deadline = time.time() + 10
+        while not os.path.exists(path) and time.time() < deadline:
+            time.sleep(0.05)
+        with open(path) as f:
+            return f.read()
+
+    def config_text(self):
+        with open(os.path.join(self.cfg, "config")) as f:
+            return f.read()
+
+
+class ConfigTests(ManageBase):
+    def test_defaults(self):
+        p = self.tn("config", "show")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        shown = [" ".join(l.split()) for l in p.stdout.splitlines()]
+        for line in ("connection = local", "autostart = off", "vibrate = off", "sound = off",
+                     "popups = on", "port = 7878", "remote_port = 7878", "server ="):
+            self.assertIn(line, shown)
+
+    def test_set_get_and_keep_other_lines(self):
+        with open(os.path.join(self.cfg, "config"), "w") as f:
+            f.write("TNOTIFY_TOKEN=keep-me\n")
+        self.assertEqual(self.tn("config", "set", "vibrate", "300,100,300").returncode, 0)
+        self.assertEqual(self.tn("config", "get", "vibrate").stdout.strip(), "300,100,300")
+        self.assertIn("TNOTIFY_TOKEN=keep-me", self.config_text())
+        self.assertIn("TNOTIFY_VIBRATE=300,100,300", self.config_text())
+
+    def test_invalid_values_rejected(self):
+        for key, value in (("connection", "carrier-pigeon"), ("vibrate", "buzz"), ("port", "99999"),
+                           ("sound", "loud"), ("server", "no spaces allowed"), ("nonsense", "x")):
+            with self.subTest(key=key):
+                p = self.tn("config", "set", key, value)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertTrue(p.stderr)
+
+    def test_restart_hint(self):
+        self.assertIn("tnotify restart", self.tn("config", "set", "connection", "lan").stdout)
+        self.assertNotIn("restart", self.tn("config", "set", "sound", "on").stdout)
+
+    def test_autostart_toggles_block_in_login_shell_rc(self):
+        self.assertEqual(self.tn("config", "set", "autostart", "on").returncode, 0)
+        with open(os.path.join(self.home, ".bashrc")) as f:
+            text = f.read()
+        self.assertEqual(text.count(START), 1)
+        self.assertIn("start --quiet", text)
+        self.assertEqual(subprocess.run(["bash", "-n", os.path.join(self.home, ".bashrc")]).returncode, 0)
+        self.tn("config", "set", "autostart", "on")
+        with open(os.path.join(self.home, ".bashrc")) as f:
+            self.assertEqual(f.read().count(START), 1)
+        self.tn("config", "set", "autostart", "off")
+        with open(os.path.join(self.home, ".bashrc")) as f:
+            self.assertEqual(f.read(), "export A=1\n")
+
+    def test_autostart_uses_zshrc_for_zsh(self):
+        self.env["SHELL"] = "/bin/zsh"
+        self.tn("config", "set", "autostart", "on")
+        with open(os.path.join(self.home, ".zshrc")) as f:
+            self.assertIn(START, f.read())
+
+    def test_interactive_menu(self):
+        p = self.tn("config", input="2\nlan\n\n")  # setting #2 = connection
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("connection", p.stdout)
+        self.assertEqual(self.tn("config", "get", "connection").stdout.strip(), "lan")
+
+    def test_interactive_menu_rejects_bad_value_and_continues(self):
+        p = self.tn("config", input="2\nfoo\n2\nreverse-ssh\n\n")
+        self.assertIn("invalid", (p.stdout + p.stderr).lower())
+        self.assertEqual(self.tn("config", "get", "connection").stdout.strip(), "reverse-ssh")
+
+
+class ProcessTests(ManageBase):
+    def bridge_args(self):
+        return json.loads(self.wait_file(self.out + ".bridge"))
+
+    def test_start_status_stop(self):
+        p = self.tn("start")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.bridge_args(), ["--host", "127.0.0.1", "--port", "7878"])
+        st = self.tn("status").stdout
+        self.assertIn("bridge: running", st)
+        self.assertIn("connection: local", st)
+        self.assertEqual(self.tn("stop").returncode, 0)
+        self.assertIn("bridge: stopped", self.tn("status").stdout)
+
+    def test_start_twice_keeps_one_bridge(self):
+        self.tn("start")
+        pid1 = open(os.path.join(self.cfg, "bridge.pid")).read()
+        self.assertIn("already running", self.tn("start").stdout)
+        self.assertEqual(open(os.path.join(self.cfg, "bridge.pid")).read(), pid1)
+
+    def test_restart_replaces_bridge(self):
+        self.tn("start")
+        pid1 = int(open(os.path.join(self.cfg, "bridge.pid")).read())
+        self.tn("restart")
+        pid2 = int(open(os.path.join(self.cfg, "bridge.pid")).read())
+        self.assertNotEqual(pid1, pid2)
+        time.sleep(0.3)
+        self.assertFalse(os.path.exists(f"/proc/{pid1}"), "old bridge must be gone")
+
+    def test_lan_and_no_popups_flags(self):
+        self.tn("config", "set", "connection", "lan")
+        self.tn("config", "set", "popups", "off")
+        self.tn("config", "set", "port", "7999")
+        self.tn("start")
+        self.assertEqual(self.bridge_args(), ["--host", "0.0.0.0", "--port", "7999", "--no-gui"])
+
+    def test_reverse_ssh_starts_and_stops_tunnel(self):
+        self.tn("config", "set", "connection", "reverse-ssh")
+        self.tn("config", "set", "server", "liu@192.168.178.2")
+        self.tn("config", "set", "remote_port", "7900")
+        self.assertEqual(self.tn("start").returncode, 0)
+        self.assertEqual(self.wait_file(self.out + ".tunnel").strip(),
+                         "liu@192.168.178.2 port=7878 remote=7900")
+        self.assertIn("tunnel: running", self.tn("status").stdout)
+        pid = int(open(os.path.join(self.cfg, "tunnel.pid")).read())
+        self.tn("stop")
+        time.sleep(0.3)
+        self.assertFalse(os.path.exists(f"/proc/{pid}"))
+        self.assertIn("tunnel: stopped", self.tn("status").stdout)
+
+    def test_reverse_ssh_without_server_is_an_error(self):
+        self.tn("config", "set", "connection", "reverse-ssh")
+        p = self.tn("start")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("server", p.stderr)
+
+    def test_quiet_start_prints_nothing(self):
+        p = self.tn("start", "--quiet")
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+
+    def test_stale_pid_file_is_ignored(self):
+        with open(os.path.join(self.cfg, "bridge.pid"), "w") as f:
+            f.write("999999")
+        self.assertIn("bridge: stopped", self.tn("status").stdout)
+        self.assertEqual(self.tn("start").returncode, 0)
+        self.assertIn("bridge: running", self.tn("status").stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

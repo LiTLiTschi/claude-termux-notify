@@ -12,6 +12,8 @@ OLD = "bash /sdcard/termux-api-bridge.sh &"
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp()
+        self.prefix = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.prefix, "bin"))
         self.bin = tempfile.mkdtemp()
         self.log = os.path.join(self.home, "calls.log")
         for name in ("pkg", "python3", "termux-toast", "pgrep", "dpkg"):
@@ -49,7 +51,7 @@ class InstallerTests(unittest.TestCase):
 
     def run_install(self, answers=None, *args, shell="/data/data/com.termux/files/usr/bin/bash"):
         env = dict(os.environ, HOME=self.home, PATH=self.bin + ":/usr/bin:/bin:" + os.environ["PATH"],
-                   SHELL=shell)
+                   SHELL=shell, PREFIX=self.prefix)
         env.pop("TNOTIFY_CONFIG_DIR", None)
         if answers is not None:
             f = tempfile.NamedTemporaryFile("w", delete=False)
@@ -69,12 +71,14 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("termuxgui", calls)
         text = self.rc(".bashrc")
         self.assertEqual(text.count(START), 1)
-        self.assertIn(os.path.join(ROOT, "bridge", "tnotify-bridge.py"), text)
+        self.assertIn(os.path.join(ROOT, "bin", "tnotify") + '" start --quiet', text)
         self.assertNotIn(START, self.rc(".zshrc"), "bash user: .zshrc must stay untouched")
+        link = os.path.join(self.prefix, "bin", "tnotify")
+        self.assertEqual(os.path.realpath(link), os.path.join(ROOT, "bin", "tnotify"))
         self.assertIn("login shell: bash", out)
         self.assertIn("# " + OLD, self.rc(".bashrc"))
         self.assertTrue(os.path.exists(os.path.join(self.home, ".shortcuts", "tasks", "Claude · Away")))
-        self.assertIn("python3 " + os.path.join(ROOT, "bridge", "tnotify-bridge.py"), calls)
+        self.assertIn("python3 " + os.path.join(ROOT, "bin", "tnotify") + " restart", calls)
 
     def test_all_no_changes_nothing(self):
         before = (self.rc(".bashrc"), self.rc(".zshrc"))
@@ -177,10 +181,10 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("termux-api -o", self.calls())
 
     def test_running_bridge_is_restarted_not_duplicated(self):
-        self.fake("pgrep", "exit 0")
-        self.fake("pkill")
         self.run_install(["y"] * 8)
-        self.assertIn("pkill -f tnotify-bridge.py", self.calls())
+        calls = self.calls()
+        self.assertIn(os.path.join(ROOT, "bin", "tnotify") + " restart", calls)
+        self.assertNotIn("bridge/tnotify-bridge.py", calls.replace("tnotify-bridge.py >>", ""))
 
 
 if __name__ == "__main__":

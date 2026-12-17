@@ -423,6 +423,27 @@ class PopupTests(ChooseTests):
         self.presenter.on_present = answer_later("terminal", {})
         self.assertEqual(self.choose([q("A?", ["1", "2"])])["status"], "terminal")
 
+    def write_config(self, text):
+        path = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "config")
+        with open(path, "w") as f:
+            f.write(text)
+        self.addCleanup(os.unlink, path)
+
+    def test_configured_vibration_and_sound_apply_to_all_notifications(self):
+        self.write_config("TNOTIFY_VIBRATE=300,100,300\nTNOTIFY_SOUND=on\n")
+        self.cli("notify", "x")
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertEqual(argv[argv.index("--vibrate") + 1], "300,100,300")
+        self.assertIn("--sound", argv)
+        self.runner.on_notify = lambda a: press(a, "--button1-action")
+        self.choose([q("A?", ["1", "2"])])
+        argv = self.wait_calls(2, "termux-notification")[1]
+        self.assertEqual(argv[argv.index("--vibrate") + 1], "300,100,300")
+
+    def test_vibration_off_by_default(self):
+        self.cli("notify", "x")
+        self.assertNotIn("--vibrate", self.wait_calls(1, "termux-notification")[0])
+
     def test_tapping_plain_notification_opens_full_text_popup(self):
         self.cli("notify", "short", "-t", "Build")
         argv = self.wait_calls(1, "termux-notification")[0]

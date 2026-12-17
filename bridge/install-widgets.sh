@@ -3,6 +3,7 @@
 # (background tasks: tapping one switches the mode or restarts the bridge).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
 bridge="$here/tnotify-bridge.py"
 tasks="$HOME/.shortcuts/tasks"
 shebang="#!/data/data/com.termux/files/usr/bin/sh"
@@ -28,13 +29,9 @@ mode_widget "Claude · Silent" silent "Silent"
 
 cat > "$tasks/Claude · Restart bridge" <<EOF
 $shebang
-# claude-termux-notify: restart the bridge
+# claude-termux-notify: restart the bridge (and tunnel)
 PATH="\$PATH:/data/data/com.termux/files/usr/bin"
-pkill -f "tnotify-bridge.py" 2>/dev/null || true
-sleep 1
-d="\${TNOTIFY_CONFIG_DIR:-\$HOME/.config/tnotify}"
-mkdir -p "\$d"
-python3 "$bridge" >> "\$d/bridge.log" 2>&1 &
+python3 "$root/bin/tnotify" restart >/dev/null 2>&1
 termux-toast "Claude bridge restarted" 2>/dev/null || true
 EOF
 chmod 700 "$tasks/Claude · Restart bridge"

@@ -47,7 +47,7 @@ class WidgetInstallerTests(unittest.TestCase):
     def test_restart_widget_points_at_this_bridge(self):
         with open(os.path.join(self.tasks, "Claude · Restart bridge")) as f:
             body = f.read()
-        self.assertIn(os.path.join(ROOT, "bridge", "tnotify-bridge.py"), body)
+        self.assertIn(os.path.join(ROOT, "bin", "tnotify") + '" restart', body)
 
     def test_reinstall_is_idempotent(self):
         p = subprocess.run(["sh", INSTALLER], env=self.env, capture_output=True, text=True)

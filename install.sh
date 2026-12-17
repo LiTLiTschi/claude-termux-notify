@@ -70,7 +70,11 @@ else
   fi
 fi
 BRIDGE="$DIR/bridge/tnotify-bridge.py"
+TNOTIFY="$DIR/bin/tnotify"
 ok "code: $DIR"
+if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ]; then
+  ln -sf "$TNOTIFY" "$PREFIX/bin/tnotify" && ok "command: tnotify (config, start, stop, restart, status)"
+fi
 
 # --- 3. native popups ---------------------------------------------------------
 VENV="${TNOTIFY_VENV:-$HOME/.venv}"
@@ -104,10 +108,7 @@ done
 block() {
   cat <<EOF
 $MARK_START
-if ! pgrep -f "tnotify-bridge.py" >/dev/null 2>&1; then
-  mkdir -p "\$HOME/.config/tnotify"
-  (python3 "$BRIDGE" >> "\$HOME/.config/tnotify/bridge.log" 2>&1 &)
-fi
+python3 "$TNOTIFY" start --quiet
 $MARK_END
 EOF
 }
@@ -147,19 +148,14 @@ fi
 
 # --- 7. start -----------------------------------------------------------------
 if ask "Start (or restart) the bridge now?" y; then
-  if pgrep -f "tnotify-bridge.py" >/dev/null 2>&1; then
-    pkill -f tnotify-bridge.py; sleep 1
-  fi
-  mkdir -p "$HOME/.config/tnotify"
-  (python3 "$BRIDGE" </dev/null >> "$HOME/.config/tnotify/bridge.log" 2>&1 &)
-  ok "bridge started; log: ~/.config/tnotify/bridge.log"
+  python3 "$TNOTIFY" restart </dev/null || ok "start failed; see ~/.config/tnotify/bridge.log"
 fi
 
 # --- 8. next steps (Claude Code itself runs elsewhere) ----------------------
 cat <<EOF
 
 Phone side done.
-Modes: /tdesk /taway /tsilent in Claude Code, or the widgets.   Check: python3 $DIR/bin/tnotify health
+Configure: tnotify config   Control: tnotify start|stop|restart|status   Modes: /tdesk /taway /tsilent or the widgets
 
 On the machine running Claude Code:
   /plugin marketplace add LiTLiTschi/claude-termux-notify

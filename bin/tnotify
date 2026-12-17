@@ -65,6 +65,10 @@ def parser():
     ap.add_argument("--json", action="store_true", help="print the raw JSON response")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("health", help="check the bridge is reachable")
+    for name, text in (("config", "phone settings: interactive, or show / get KEY / set KEY VALUE"),
+                       ("start", "start the bridge (and tunnel) on this phone"), ("stop", "stop them"),
+                       ("restart", "restart them"), ("status", "show bridge/tunnel state")):
+        sub.add_parser(name, help=text)
 
     p = sub.add_parser("notify", help="fire-and-forget notification")
     p.add_argument("content")
@@ -161,7 +165,23 @@ def run(a):
     return call("/remove", {"id": a.id}, timeout=20), "removed"
 
 
+MANAGE = ("config", "start", "stop", "restart", "status")
+
+
+def health_line():
+    try:
+        return f"ok (bridge {call('/health', timeout=5).get('version')})"
+    except BridgeError as e:
+        return f"unreachable ({e})"
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in MANAGE:
+        here = os.path.dirname(os.path.realpath(__file__))
+        sys.path.insert(0, os.path.join(here, "..", "bridge"))
+        import tnotify_manage
+        return tnotify_manage.main(argv, health=health_line)
     a = parser().parse_args(argv)
     try:
         res, out = run(a)

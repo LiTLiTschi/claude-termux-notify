@@ -90,7 +90,18 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 | `tnotify dialog confirm\|text\|radio\|… "title" [--values a,b]` | Plain `termux-dialog` |
 | `tnotify toast "text"` · `vibrate` · `remove <id>` | Helpers |
 
-**On the phone:** `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--print-token]`, `bridge/tnotify-tunnel.sh user@server`,
+**On the phone** (the installer puts `tnotify` on PATH):
+
+| Command | What it does |
+|---|---|
+| `tnotify config` | Interactive settings menu; also `config show` / `get KEY` / `set KEY VALUE` |
+| `tnotify start` / `stop` / `restart` / `status` | Control the bridge and, with `connection reverse-ssh`, the tunnel |
+
+Settings: `autostart` (on/off, edits your login shell's rc file), `connection` (local / lan / reverse-ssh), `server` (user@host),
+`port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`), `sound` (on/off), `popups` (on/off).
+Example for a reverse SSH tunnel: `tnotify config set connection reverse-ssh; tnotify config set server liu@192.168.178.2; tnotify restart`.
+
+Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--print-token]`, `bridge/tnotify-tunnel.sh user@server`,
 `bridge/install-widgets.sh`.
 
 ## Hooks

@@ -1,6 +1,8 @@
 # Changelog
 
 ## 0.2.0 (2026-12-17)
+- **`tnotify config` / `start` / `stop` / `restart` / `status` on the phone:** settings for autostart, connection (local / lan / reverse-ssh), server, ports, vibration, sound and popups. Processes are fully detached, with PID files in ``/.config/tnotify/`. The installer links `tnotify` into `$PREFIX/bin`.
+- Tapping any notification opens a popup with its full text (Claude's whole last message for "done").
 - **Modes:** desk (popup right away), away (notification) and silent (all hooks off), stored on the phone. Switch them with `/tdesk`, `/taway`, `/tsilent`, `tnotify mode` or Termux:Widget buttons (`bridge/install-widgets.sh`).
 - **AskUserQuestion answered on the phone** through a `PermissionRequest` hook. If there's no answer, the terminal dialog shows as usual.
 - **`tnotify choose`** / `POST /choose`: option buttons in notifications, `Other…` for typing, and `Terminal`.
