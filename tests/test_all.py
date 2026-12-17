@@ -1,0 +1,235 @@
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ["TNOTIFY_CONFIG_DIR"] = tempfile.mkdtemp()
+
+
+def load(name, rel):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(ROOT, rel))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+bridge_mod = load("tnotify_bridge", "bridge/tnotify-bridge.py")
+client = load("tnotify_cli", "bin/tnotify")
+hook = load("tnotify_hook", "hooks/notify-hook.py")
+TOKEN = "test-token"
+
+
+class FakeRunner:
+    """Records argv instead of calling Termux:API; can simulate button presses."""
+
+    def __init__(self):
+        self.calls = []
+        self.on_notify = None
+        self.dialog_out = '{"code":-1,"text":"yes"}'
+
+    def __call__(self, argv, timeout=None):
+        self.calls.append(argv)
+        prog = os.path.basename(argv[0])
+        if prog == "termux-notification" and self.on_notify:
+            self.on_notify(argv)
+        if prog == "termux-dialog":
+            return 0, self.dialog_out, ""
+        return 0, "", ""
+
+
+def press(argv, button, typed=None):
+    """Run a notification button's action through sh, like Termux:API does."""
+    action = argv[argv.index(button) + 1]
+    env = dict(os.environ)
+    if typed is not None:
+        env["REPLY"] = typed
+
+    def go():
+        time.sleep(0.2)
+        subprocess.run(["sh", "-c", action], env=env, capture_output=True)
+
+    threading.Thread(target=go, daemon=True).start()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.runner = FakeRunner()
+        self.httpd, self.bridge = bridge_mod.serve("127.0.0.1", 0, TOKEN, run=self.runner)
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        os.environ["TNOTIFY_URL"] = self.url
+        os.environ["TNOTIFY_TOKEN"] = TOKEN
+        os.environ.pop("TNOTIFY_HOOKS", None)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = client.main(list(args))
+        return rc, out.getvalue().strip(), err.getvalue()
+
+    def raw(self, path, body, token=TOKEN):
+        h = {"Authorization": "Bearer " + token} if token else {}
+        req = urllib.request.Request(self.url + path, data=body, method="POST", headers=h)
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+
+class BridgeTests(Base):
+    def test_health_requires_token(self):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(self.url + "/health")
+        self.assertEqual(cm.exception.code, 401)
+        self.assertEqual(self.cli("health")[:2], (0, "ok (bridge 0.1.0)"))
+
+    def test_wrong_token_runs_nothing(self):
+        os.environ["TNOTIFY_TOKEN"] = "nope"
+        rc, _, err = self.cli("notify", "x")
+        self.assertEqual(rc, 2)
+        self.assertIn("401", err)
+        self.assertEqual(self.runner.calls, [])
+
+    def test_notify_argv_no_shell(self):
+        rc, out, _ = self.cli("notify", "hi; rm -rf /", "-t", "$(id)", "--priority", "high", "-i", "x1")
+        self.assertEqual((rc, out), (0, "sent"))
+        argv = self.runner.calls[0]
+        self.assertEqual(os.path.basename(argv[0]), "termux-notification")
+        self.assertIn("hi; rm -rf /", argv)
+        self.assertIn("$(id)", argv)
+        self.assertEqual(argv[argv.index("--priority") + 1], "high")
+        self.assertEqual(argv[argv.index("--id") + 1], "x1")
+
+    def test_ask_reply_roundtrip(self):
+        typed = "it's \"main\"; $HOME \x60id\x60"
+        self.runner.on_notify = lambda argv: press(argv, "--button1-action", typed=typed)
+        self.assertEqual(self.cli("ask", "Which branch?", "--timeout", "10")[:2], (0, typed))
+        self.assertEqual(os.path.basename(self.runner.calls[-1][0]), "termux-notification-remove")
+        self.assertEqual(self.bridge.pending, {})
+
+    def test_ask_ok_and_swipe(self):
+        self.runner.on_notify = lambda argv: press(argv, "--button2-action")
+        self.assertEqual(self.cli("ask", "q", "--timeout", "10")[1], "(dismissed)")
+        self.runner.on_notify = lambda argv: press(argv, "--on-delete")
+        self.assertEqual(self.cli("ask", "q", "--timeout", "10")[1], "(dismissed)")
+
+    def test_ask_timeout(self):
+        self.assertEqual(self.cli("ask", "q", "--timeout", "0.5")[1], "(timeout)")
+        self.assertEqual(self.bridge.pending, {})
+
+    def test_ask_action_contains_no_token(self):
+        self.cli("ask", "q", "--timeout", "0.2")
+        self.assertNotIn(TOKEN, " ".join(self.runner.calls[0]))
+
+    def test_reply_bad_nonce(self):
+        self.assertEqual(self.raw("/_reply/abc?k=bad", b"x", token=None), 404)
+
+    def test_dialog(self):
+        self.assertEqual(self.cli("dialog", "confirm", "Deploy?")[1], "yes")
+        self.runner.dialog_out = '{"code":-1,"text":"prod"}'
+        self.assertEqual(self.cli("dialog", "radio", "Env", "--values", "dev,prod")[1], "prod")
+        argv = self.runner.calls[-1]
+        self.assertEqual(argv[1], "radio")
+        self.assertEqual(argv[argv.index("-v") + 1], "dev,prod")
+        self.runner.dialog_out = '{"code":-2,"text":""}'
+        self.assertEqual(self.cli("dialog", "text", "Msg")[1], "(cancelled)")
+
+    def test_bad_requests(self):
+        self.assertEqual(self.raw("/dialog", b'{"widget":"evil"}'), 400)
+        self.assertEqual(self.raw("/notify", b'[1]'), 400)
+        self.assertEqual(self.raw("/nope", b'{}'), 404)
+        self.assertEqual(self.raw("/notify", b"x" * (70 * 1024)), 413)
+
+    def test_unreachable(self):
+        os.environ["TNOTIFY_URL"] = "http://127.0.0.1:1"
+        rc, _, err = self.cli("health")
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot reach", err)
+
+    def test_config_file(self):
+        del os.environ["TNOTIFY_URL"], os.environ["TNOTIFY_TOKEN"]
+        path = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "config")
+        with open(path, "w") as f:
+            f.write(f"# comment\nTNOTIFY_URL={self.url}\nTNOTIFY_TOKEN='{TOKEN}'\n")
+        try:
+            self.assertEqual(self.cli("health")[0], 0)
+        finally:
+            os.unlink(path)
+
+
+class HookTests(Base):
+    def test_build_stop(self):
+        t, c = hook.build({"hook_event_name": "Stop", "cwd": "/x/proj",
+                           "last_assistant_message": "\n**Done** fixing tests.\nmore"})
+        self.assertEqual(t, "✅ Claude done · proj")
+        self.assertEqual(c, "Done fixing tests.")
+
+    def test_build_stop_transcript_fallback(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write(json.dumps({"type": "assistant", "message": {"role": "assistant",
+                                "content": [{"type": "text", "text": "All green."}]}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "message": {"role": "assistant",
+                                "content": [{"type": "tool_use", "name": "Bash"}]}}) + "\n")
+        try:
+            self.assertEqual(hook.build({"hook_event_name": "Stop", "cwd": "/p",
+                                         "transcript_path": f.name})[1], "All green.")
+        finally:
+            os.unlink(f.name)
+
+    def test_skips(self):
+        self.assertIsNone(hook.build({"hook_event_name": "Notification", "notification_type": "idle_prompt"}))
+        self.assertIsNone(hook.build({"hook_event_name": "Stop", "stop_hook_active": True}))
+        self.assertIsNone(hook.build({"hook_event_name": "PreToolUse", "tool_name": "Bash"}))
+
+    def test_ask_question(self):
+        _, c = hook.build({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "cwd": "/p",
+                           "tool_input": {"questions": [{"question": "Which DB?"}, {"question": "x"}]}})
+        self.assertEqual(c, "Which DB? (+1 more)")
+
+    def run_hook(self, ev, **env):
+        return subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")],
+                              input=json.dumps(ev), text=True, capture_output=True,
+                              env=dict(os.environ, **env), timeout=20)
+
+    def test_hook_end_to_end(self):
+        p = self.run_hook({"hook_event_name": "Notification", "message": "Claude needs your permission",
+                           "notification_type": "permission_prompt", "cwd": "/a/b/my proj"})
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+        argv = self.runner.calls[-1]
+        self.assertIn("Claude needs your permission", argv)
+        self.assertEqual(argv[argv.index("--id") + 1], "claude-my_proj")
+
+    def test_hook_silent_when_unreachable(self):
+        p = self.run_hook({"hook_event_name": "Stop", "cwd": "/p", "last_assistant_message": "x"},
+                          TNOTIFY_URL="http://127.0.0.1:1")
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+
+    def test_hook_disabled(self):
+        self.run_hook({"hook_event_name": "Stop", "cwd": "/p", "last_assistant_message": "x"}, TNOTIFY_HOOKS="0")
+        self.assertEqual(self.runner.calls, [])
+
+    def test_hook_garbage_input(self):
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")], input="not json",
+                           text=True, capture_output=True, timeout=20)
+        self.assertEqual(p.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

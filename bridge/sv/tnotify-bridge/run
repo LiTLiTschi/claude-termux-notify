@@ -1,0 +1,7 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# termux-services (runit) service. Install:
+#   mkdir -p $PREFIX/var/service && cp -r bridge/sv/tnotify-bridge $PREFIX/var/service/
+#   sed -i "s#@BRIDGE@#$PWD/bridge/tnotify-bridge.py#" $PREFIX/var/service/tnotify-bridge/run
+#   sv-enable tnotify-bridge
+exec 2>&1
+exec python3 @BRIDGE@

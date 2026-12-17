@@ -1,0 +1,16 @@
+{
+  "name": "claude-termux-notify",
+  "version": "0.1.0",
+  "description": "Talk to your Android phone via Termux:API: notifications when Claude is done or needs input, and ask/dialog round-trips over localhost, remote IP or reverse SSH.",
+  "author": {
+    "name": "LiTLiTschi"
+  },
+  "repository": "https://github.com/LiTLiTschi/claude-termux-notify",
+  "license": "MIT",
+  "keywords": [
+    "termux",
+    "android",
+    "notification",
+    "hooks"
+  ]
+}

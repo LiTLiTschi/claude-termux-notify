@@ -1,0 +1,13 @@
+{
+  "name": "claude-termux-notify",
+  "owner": {
+    "name": "LiTLiTschi"
+  },
+  "plugins": [
+    {
+      "name": "claude-termux-notify",
+      "source": "./",
+      "description": "Termux:API notifications and questions for Claude Code"
+    }
+  ]
+}
