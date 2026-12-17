@@ -95,7 +95,7 @@ Every request needs `Authorization: Bearer <token>`, and bodies are JSON:
 `GET /health`, `POST /notify {title,content,id?,priority?,sound?,vibrate?}`,
 `POST /ask {title,content,id?,timeout?}`, `POST /dialog {widget,title,hint?,values?,multiline?,timeout?}`,
 `POST /toast {text}`, `POST /vibrate {duration_ms}`, `POST /remove {id}`.
-Commands run as argument lists, never through a shell. Notification buttons reply through
+Commands run as argument lists, never through a shell. `/notify`, `/toast`, `/vibrate` and `/remove` answer `202` at once and call Termux:API in the background, because a Termux:API call can take several seconds. Notification buttons reply through
 `/_reply/<id>` with a one-time nonce, so the token never appears in notification actions.
 
 ## Tests

@@ -77,6 +77,15 @@ class Base(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
 
+    def wait_calls(self, n=1, prog=None):
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            calls = [c for c in self.runner.calls if not prog or os.path.basename(c[0]) == prog]
+            if len(calls) >= n:
+                return calls
+            time.sleep(0.02)
+        self.fail(f"expected {n} call(s) to {prog}, got {self.runner.calls}")
+
     def cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
@@ -110,7 +119,7 @@ class BridgeTests(Base):
     def test_notify_argv_no_shell(self):
         rc, out, _ = self.cli("notify", "hi; rm -rf /", "-t", "$(id)", "--priority", "high", "-i", "x1")
         self.assertEqual((rc, out), (0, "sent"))
-        argv = self.runner.calls[0]
+        argv = self.wait_calls()[0]
         self.assertEqual(os.path.basename(argv[0]), "termux-notification")
         self.assertIn("hi; rm -rf /", argv)
         self.assertIn("$(id)", argv)
@@ -121,7 +130,7 @@ class BridgeTests(Base):
         typed = "it's \"main\"; $HOME \x60id\x60"
         self.runner.on_notify = lambda argv: press(argv, "--button1-action", typed=typed)
         self.assertEqual(self.cli("ask", "Which branch?", "--timeout", "10")[:2], (0, typed))
-        self.assertEqual(os.path.basename(self.runner.calls[-1][0]), "termux-notification-remove")
+        self.wait_calls(1, "termux-notification-remove")
         self.assertEqual(self.bridge.pending, {})
 
     def test_ask_ok_and_swipe(self):
@@ -156,6 +165,15 @@ class BridgeTests(Base):
         self.assertEqual(self.raw("/notify", b'[1]'), 400)
         self.assertEqual(self.raw("/nope", b'{}'), 404)
         self.assertEqual(self.raw("/notify", b"x" * (70 * 1024)), 413)
+
+    def test_notify_returns_before_slow_termux_call(self):
+        def slow(argv, timeout=None):
+            time.sleep(2)
+            return 0, "", ""
+        self.bridge.run = slow
+        t0 = time.time()
+        self.assertEqual(self.cli("notify", "x")[:2], (0, "sent"))
+        self.assertLess(time.time() - t0, 1)
 
     def test_unreachable(self):
         os.environ["TNOTIFY_URL"] = "http://127.0.0.1:1"
@@ -212,7 +230,7 @@ class HookTests(Base):
         p = self.run_hook({"hook_event_name": "Notification", "message": "Claude needs your permission",
                            "notification_type": "permission_prompt", "cwd": "/a/b/my proj"})
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
-        argv = self.runner.calls[-1]
+        argv = self.wait_calls()[-1]
         self.assertIn("Claude needs your permission", argv)
         self.assertEqual(argv[argv.index("--id") + 1], "claude-my_proj")
 
@@ -223,6 +241,7 @@ class HookTests(Base):
 
     def test_hook_disabled(self):
         self.run_hook({"hook_event_name": "Stop", "cwd": "/p", "last_assistant_message": "x"}, TNOTIFY_HOOKS="0")
+        time.sleep(0.3)
         self.assertEqual(self.runner.calls, [])
 
     def test_hook_garbage_input(self):

@@ -35,6 +35,8 @@ transports: localhost, a remote IP, or a reverse SSH tunnel opened from the phon
   - `/_reply/<rid>?k=<nonce>` — internal: notification button actions call it via `curl` on
     127.0.0.1. Authenticated by a per-request random nonce, so the main token never appears in
     notification actions. Only one port is ever needed.
+- Fire-and-forget actions (notify, toast, vibrate, remove) reply `202 {"ok":true,"queued":true}` immediately and
+  run Termux:API in a background thread (calls take 8–10 s on some devices); failures are logged by the bridge.
 - Threaded server, no polling, no wakelock: idle cost is a blocked `accept()`.
 
 ## Transports

@@ -80,6 +80,18 @@ class Bridge:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return p.returncode, p.stdout, p.stderr
 
+    def fire(self, argv, timeout=60):
+        """Run a slow Termux:API call in the background (calls can take ~10 s) and answer at once."""
+        def go():
+            try:
+                rc, _, err = self.run(argv, timeout=timeout)
+                if rc != 0:
+                    print(f"[tnotify] {os.path.basename(argv[0])} failed: {(err or '').strip()}", file=sys.stderr)
+            except Exception as e:
+                print(f"[tnotify] {os.path.basename(argv[0])} error: {e}", file=sys.stderr)
+        threading.Thread(target=go, daemon=True).start()
+        return 202, {"ok": True, "queued": True}
+
     @staticmethod
     def _result(rc, err):
         return (200, {"ok": True}) if rc == 0 else (502, {"ok": False, "error": (err or "").strip() or f"exit {rc}"})
@@ -96,8 +108,7 @@ class Bridge:
         if d.get("vibrate"):
             v = d["vibrate"]
             argv += ["--vibrate", s(v, 100) if isinstance(v, str) else "200,100,200"]
-        rc, _, err = self.run(argv, timeout=30)
-        return self._result(rc, err)
+        return self.fire(argv)
 
     def _cb(self, rid, nonce, status, body_expr):
         # Executed by Termux:API through a shell; $REPLY holds the typed text for reply buttons.
@@ -119,7 +130,7 @@ class Bridge:
             "--on-delete", self._cb(rid, p.nonce, "dismissed", "''"),
         ]
         try:
-            rc, _, err = self.run(argv, timeout=30)
+            rc, _, err = self.run(argv, timeout=60)
             if rc != 0:
                 return self._result(rc, err)
             if not p.event.wait(timeout if timeout > 0 else None):
@@ -128,7 +139,7 @@ class Bridge:
         finally:
             with self.lock:
                 self.pending.pop(rid, None)
-            self.run([which("termux-notification-remove"), nid], timeout=15)
+            self.fire([which("termux-notification-remove"), nid])
 
     def deliver(self, rid, nonce, status, body):
         with self.lock:
@@ -168,19 +179,16 @@ class Bridge:
         return 200, res
 
     def toast(self, d):
-        rc, _, err = self.run([which("termux-toast"), s(d.get("text"))], timeout=15)
-        return self._result(rc, err)
+        return self.fire([which("termux-toast"), s(d.get("text"))])
 
     def vibrate(self, d):
         ms = int(max(50, min(num(d.get("duration_ms"), 500), 5000)))
-        rc, _, err = self.run([which("termux-vibrate"), "-f", "-d", str(ms)], timeout=15)
-        return self._result(rc, err)
+        return self.fire([which("termux-vibrate"), "-f", "-d", str(ms)])
 
     def remove(self, d):
         if not d.get("id"):
             return 400, {"ok": False, "error": "id required"}
-        rc, _, err = self.run([which("termux-notification-remove"), s(d["id"], 100)], timeout=15)
-        return self._result(rc, err)
+        return self.fire([which("termux-notification-remove"), s(d["id"], 100)])
 
 
 def make_handler(bridge):
@@ -198,7 +206,10 @@ def make_handler(bridge):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # client gave up (e.g. a hook with a short timeout)
 
         def _authed(self):
             h = self.headers.get("Authorization", "")
