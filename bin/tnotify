@@ -91,6 +91,13 @@ def parser():
     p.add_argument("text")
     p = sub.add_parser("vibrate")
     p.add_argument("-d", "--duration-ms", type=int, default=500)
+    p = sub.add_parser("choose", help="ask the user to pick one option; prints the answer")
+    p.add_argument("question")
+    p.add_argument("options", nargs="+", metavar="LABEL[=DESCRIPTION]")
+    p.add_argument("--header", default="")
+    p.add_argument("--multi", action="store_true", help="allow several answers")
+    p.add_argument("--timeout", type=float, default=600, help="seconds to wait (0 = forever)")
+
     p = sub.add_parser("mode", help="show or set the mode (desk, away, silent)")
     p.add_argument("set", nargs="?", choices=["desk", "away", "silent"])
     p = sub.add_parser("remove", help="remove a notification by id")
@@ -125,6 +132,16 @@ def run(a):
         if a.widget == "confirm":
             return res, "yes" if res.get("text") == "yes" else "no"
         return res, res.get("text", "")
+    if a.cmd == "choose":
+        opts = []
+        for o in a.options:
+            label, _, desc = o.partition("=")
+            opts.append({"label": label.strip(), "description": desc.strip()})
+        question = {"question": a.question, "header": a.header, "multiSelect": a.multi, "options": opts}
+        res = call("/choose", {"questions": [question], "timeout": a.timeout}, timeout=wait_timeout(a.timeout))
+        if res.get("status") == "answered":
+            return res, res.get("answers", {}).get(a.question, "")
+        return res, f"({res.get('status')})"
     if a.cmd == "mode":
         res = call("/mode", {"mode": a.set}, timeout=10) if a.set else call("/mode", timeout=10)
         return res, res.get("mode", "")

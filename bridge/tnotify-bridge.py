@@ -80,6 +80,52 @@ def num(v, default):
         return default
 
 
+def validate_questions(qs):
+    """Return a cleaned list of AskUserQuestion-style questions or raise ValueError."""
+    if not isinstance(qs, list) or not 1 <= len(qs) <= 4:
+        raise ValueError("questions must be a list of 1-4 questions")
+    out = []
+    for q in qs:
+        if not isinstance(q, dict) or not str(q.get("question") or "").strip():
+            raise ValueError("each question needs a 'question' text")
+        opts = q.get("options")
+        if not isinstance(opts, list) or not 2 <= len(opts) <= 10:
+            raise ValueError("each question needs 2-10 options")
+        clean = []
+        for o in opts:
+            label = s((o or {}).get("label"), 200).strip() if isinstance(o, dict) else ""
+            if not label:
+                raise ValueError("every option needs a label")
+            clean.append({"label": label, "description": s(o.get("description"), 1000),
+                          "preview": s(o.get("preview"), 8000), "html": s(o.get("html"), 200000)})
+        if len({o["label"] for o in clean}) != len(clean):
+            raise ValueError("option labels must be unique")
+        out.append({"question": s(q["question"], 1000), "header": s(q.get("header"), 40),
+                     "multiSelect": bool(q.get("multiSelect")), "options": clean})
+    return out
+
+
+def plan_notification(questions, project="Claude"):
+    """Decide what an away-mode question notification looks like (Android allows 3 buttons)."""
+    first = questions[0]
+    title = f"❓ {first.get('header') or 'Claude asks'} · {project}"
+    lines = []
+    for q in questions:
+        lines.append(q["question"])
+        for o in q["options"]:
+            lines.append(f"• {o['label']}: {o['description']}" if o.get("description") else f"• {o['label']}")
+        lines.append("")
+    lines.append("Tap to open the full view.")
+    opts = first["options"]
+    if len(questions) == 1 and not first.get("multiSelect") and len(opts) <= 3:
+        buttons = [{"label": o["label"], "kind": "option", "index": i} for i, o in enumerate(opts)]
+        if len(opts) <= 2:
+            buttons.append({"label": "Other…", "kind": "reply"})
+    else:
+        buttons = [{"label": "Terminal", "kind": "terminal"}]
+    return {"title": title, "content": "\n".join(lines).strip(), "buttons": buttons}
+
+
 def unquote_reply(body):
     """Undo Termux:API's direct-reply quoting: "text with \" inside" -> text with " inside."""
     if len(body) >= 2 and body[0] == '"' and body[-1] == '"':
@@ -92,11 +138,12 @@ class Pending:
         self.event = threading.Event()
         self.reply = None
         self.status = None
+        self.index = None
         self.nonce = secrets.token_urlsafe(16)
 
 
 class Bridge:
-    ROUTES = {"/notify": "notify", "/ask": "ask", "/dialog": "dialog",
+    ROUTES = {"/notify": "notify", "/ask": "ask", "/dialog": "dialog", "/choose": "choose",
               "/toast": "toast", "/vibrate": "vibrate", "/remove": "remove"}
 
     def __init__(self, token, port, run=None):
@@ -141,23 +188,22 @@ class Bridge:
             argv += ["--vibrate", s(v, 100) if isinstance(v, str) else "200,100,200"]
         return self.fire(argv)
 
-    def _cb(self, rid, nonce, status, reply=False):
+    def _cb(self, rid, nonce, status, reply=False, index=None):
         """Shell action for a notification button, run by Termux:API with sh -c.
 
         For reply buttons Termux:API replaces the literal $REPLY with the typed text wrapped
         in double quotes (only " escaped). A quoted heredoc keeps the shell from expanding
         it; the bridge removes the quoting again in unquote_reply()."""
         url = f"http://127.0.0.1:{self.port}/_reply/{rid}?k={nonce}&s={status}"
+        if index is not None:
+            url += f"&i={int(index)}"
         curl = f"{which('curl')} -s -m 5 -X POST"
         if reply:
             return f"{curl} --data-binary @- '{url}' <<'TNOTIFY_EOF'\n$REPLY\nTNOTIFY_EOF"
         return f"{curl} --data-binary '' '{url}'"
 
     def ask(self, d):
-        rid = secrets.token_hex(8)
-        p = Pending()
-        with self.lock:
-            self.pending[rid] = p
+        rid, p = self._new_pending()
         nid = s(d.get("id") or f"tnotify-ask-{rid}", 100)
         timeout = num(d.get("timeout"), 600.0)
         argv = [
@@ -179,14 +225,61 @@ class Bridge:
                 self.pending.pop(rid, None)
             self.fire([which("termux-notification-remove"), nid])
 
-    def deliver(self, rid, nonce, status, body):
+    def _new_pending(self):
+        rid = secrets.token_hex(8)
+        p = Pending()
+        with self.lock:
+            self.pending[rid] = p
+        return rid, p
+
+    def choose(self, d):
+        try:
+            questions = validate_questions(d.get("questions"))
+        except ValueError as e:
+            return 400, {"ok": False, "error": str(e)}
+        timeout = num(d.get("timeout"), 600.0)
+        rid, p = self._new_pending()
+        nid = f"tnotify-choose-{rid}"
+        plan = plan_notification(questions, project=s(d.get("project") or "Claude", 60))
+        argv = [which("termux-notification"), "--id", nid, "--ongoing", "--priority", "high",
+                "-t", plan["title"], "-c", plan["content"],
+                "--on-delete", self._cb(rid, p.nonce, "dismissed")]
+        for n, b in enumerate(plan["buttons"], 1):
+            if b["kind"] == "option":
+                action = self._cb(rid, p.nonce, "option", index=b["index"])
+            elif b["kind"] == "reply":
+                action = self._cb(rid, p.nonce, "reply", reply=True)
+            else:
+                action = self._cb(rid, p.nonce, "terminal")
+            argv += [f"--button{n}", b["label"], f"--button{n}-action", action]
+        try:
+            rc, _, err = self.run(argv, timeout=60)
+            if rc != 0:
+                return self._result(rc, err)
+            if not p.event.wait(timeout if timeout > 0 else None):
+                return 200, {"ok": True, "status": "timeout", "answers": {}}
+            first = questions[0]
+            if p.status == "option" and p.index is not None and 0 <= p.index < len(first["options"]):
+                return 200, {"ok": True, "status": "answered",
+                             "answers": {first["question"]: first["options"][p.index]["label"]}}
+            if p.status == "reply" and p.reply:
+                return 200, {"ok": True, "status": "answered", "answers": {first["question"]: p.reply}}
+            status = "terminal" if p.status == "terminal" else "dismissed"
+            return 200, {"ok": True, "status": status, "answers": {}}
+        finally:
+            with self.lock:
+                self.pending.pop(rid, None)
+            self.fire([which("termux-notification-remove"), nid])
+
+    def deliver(self, rid, nonce, status, body, index=None):
         with self.lock:
             p = self.pending.get(rid)
         if not p or not hmac.compare_digest(p.nonce, nonce or ""):
             return 404, {"ok": False, "error": "unknown request"}
         if not p.event.is_set():
             p.reply = unquote_reply(body)
-            p.status = status if status in ("reply", "dismissed") else "reply"
+            p.status = status if status in ("reply", "dismissed", "option", "terminal") else "reply"
+            p.index = index
             p.event.set()
         return 200, {"ok": True}
 
@@ -276,8 +369,13 @@ def make_handler(bridge):
             raw = self.rfile.read(n) if n else b""
             if u.path.startswith("/_reply/"):
                 q = urllib.parse.parse_qs(u.query)
+                try:
+                    index = int(q["i"][0]) if "i" in q else None
+                except ValueError:
+                    index = None
                 code, obj = bridge.deliver(u.path[len("/_reply/"):], q.get("k", [""])[0],
-                                           q.get("s", ["reply"])[0], raw.decode("utf-8", "replace").strip())
+                                           q.get("s", ["reply"])[0], raw.decode("utf-8", "replace").strip(),
+                                           index=index)
                 return self._send(code, obj)
             if u.path == "/mode":
                 if not self._authed():

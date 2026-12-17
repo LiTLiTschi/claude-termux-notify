@@ -240,6 +240,87 @@ class ModeTests(Base):
         self.assertEqual(self.raw("/mode", b'{"mode":"desk"}', token="nope"), 401)
 
 
+def q(question, labels, multi=False, header="Pick"):
+    return {"question": question, "header": header, "multiSelect": multi,
+            "options": [{"label": l, "description": f"about {l}"} for l in labels]}
+
+
+class PlanTests(unittest.TestCase):
+    def plan(self, questions):
+        return bridge_mod.plan_notification(questions, project="proj")
+
+    def test_three_options_become_buttons(self):
+        p = self.plan([q("Which layout?", ["Sidebar", "Tabs", "Single page"])])
+        self.assertEqual([b["label"] for b in p["buttons"]], ["Sidebar", "Tabs", "Single page"])
+        self.assertEqual([b["kind"] for b in p["buttons"]], ["option"] * 3)
+
+    def test_two_options_get_other_reply_button(self):
+        p = self.plan([q("Deploy?", ["Yes", "No"])])
+        self.assertEqual([(b["label"], b["kind"]) for b in p["buttons"]],
+                         [("Yes", "option"), ("No", "option"), ("Other…", "reply")])
+
+    def test_complex_questions_only_offer_terminal(self):
+        for qs in ([q("A?", ["1", "2", "3", "4"])],
+                   [q("A?", ["1", "2"], multi=True)],
+                   [q("A?", ["1", "2"]), q("B?", ["3", "4"])]):
+            with self.subTest(qs=qs):
+                self.assertEqual([b["kind"] for b in self.plan(qs)["buttons"]], ["terminal"])
+
+    def test_content_lists_options_with_descriptions(self):
+        p = self.plan([q("Which layout?", ["Sidebar", "Tabs"], header="UI approach")])
+        self.assertIn("UI approach", p["title"])
+        self.assertIn("proj", p["title"])
+        self.assertIn("Which layout?", p["content"])
+        self.assertIn("• Sidebar: about Sidebar", p["content"])
+        self.assertIn("Tap", p["content"])
+
+
+class ChooseTests(Base):
+    def choose(self, questions, timeout=10):
+        req = urllib.request.Request(self.url + "/choose", method="POST",
+                                     data=json.dumps({"questions": questions, "timeout": timeout}).encode(),
+                                     headers={"Authorization": "Bearer " + TOKEN})
+        with urllib.request.urlopen(req, timeout=timeout + 10) as r:
+            return json.loads(r.read())
+
+    def test_option_button_answers(self):
+        self.runner.on_notify = lambda argv: press(argv, "--button2-action")
+        res = self.choose([q("Which layout?", ["Sidebar", "Tabs", "Single page"])])
+        self.assertEqual(res["status"], "answered")
+        self.assertEqual(res["answers"], {"Which layout?": "Tabs"})
+
+    def test_labels_with_quotes_survive(self):
+        self.runner.on_notify = lambda argv: press(argv, "--button1-action")
+        res = self.choose([q("Pick", ['say "hi"; rm -rf x', "b"])])
+        self.assertEqual(res["answers"], {"Pick": 'say "hi"; rm -rf x'})
+
+    def test_other_reply_answers_free_text(self):
+        typed = 'use "both" $HOME'
+        self.runner.on_notify = lambda argv: press(argv, "--button3-action", typed=typed)
+        res = self.choose([q("Deploy?", ["Yes", "No"])])
+        self.assertEqual(res["answers"], {"Deploy?": typed})
+
+    def test_terminal_button(self):
+        self.runner.on_notify = lambda argv: press(argv, "--button1-action")
+        res = self.choose([q("A?", ["1", "2", "3", "4"])])
+        self.assertEqual((res["status"], res["answers"]), ("terminal", {}))
+
+    def test_timeout_and_cleanup(self):
+        res = self.choose([q("A?", ["1", "2"])], timeout=0.5)
+        self.assertEqual(res["status"], "timeout")
+        self.assertEqual(self.bridge.pending, {})
+        self.wait_calls(1, "termux-notification-remove")
+
+    def test_invalid_questions_rejected(self):
+        self.assertEqual(self.raw("/choose", b'{"questions": []}'), 400)
+        self.assertEqual(self.raw("/choose", b'{"questions": [{"question": "x", "options": []}]}'), 400)
+
+    def test_cli_choose(self):
+        self.runner.on_notify = lambda argv: press(argv, "--button1-action")
+        rc, out, _ = self.cli("choose", "Deploy?", "Yes=ship it", "No=wait", "--timeout", "10")
+        self.assertEqual((rc, out), (0, "Yes"))
+
+
 class SlashCommandTests(Base):
     def run_command_file(self, name):
         path = os.path.join(ROOT, "commands", name + ".md")
