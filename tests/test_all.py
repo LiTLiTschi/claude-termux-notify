@@ -323,6 +323,26 @@ class ChooseTests(Base):
         self.assertEqual(self.raw("/choose", b'{"questions": []}'), 400)
         self.assertEqual(self.raw("/choose", b'{"questions": [{"question": "x", "options": []}]}'), 400)
 
+    def test_cli_choose_with_html_mockups(self):
+        seen = {}
+        orig = self.bridge.choose
+        def spy(d):
+            seen.update(d)
+            return 200, {"ok": True, "status": "answered", "answers": {"Layout?": "Tabs"}}
+        self.bridge.choose = spy
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False) as f:
+                f.write("<div>tabs mock</div>")
+            rc, out, _ = self.cli("choose", "Layout?", "Sidebar=left nav", "Tabs=top tabs",
+                                  "--html", f"Tabs={f.name}", "--timeout", "10")
+        finally:
+            self.bridge.choose = orig
+            os.unlink(f.name)
+        self.assertEqual((rc, out), (0, "Tabs"))
+        opts = seen["questions"][0]["options"]
+        self.assertEqual(opts[1]["html"], "<div>tabs mock</div>")
+        self.assertNotIn("html", opts[0])
+
     def test_cli_choose(self):
         self.runner.on_notify = lambda argv: press(argv, "--button1-action")
         rc, out, _ = self.cli("choose", "Deploy?", "Yes=ship it", "No=wait", "--timeout", "10")
@@ -521,6 +541,71 @@ class HookTests(Base):
         p = self.run_hook({"hook_event_name": "Stop", "cwd": "/p", "last_assistant_message": "x"},
                           TNOTIFY_URL="http://127.0.0.1:1")
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+
+    def ask_event(self, questions):
+        return {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion", "cwd": "/a/proj",
+                "tool_input": {"questions": questions}}
+
+    def test_ask_user_question_answered_from_phone(self):
+        self.runner.on_notify = lambda argv: press(argv, "--button2-action")
+        qs = [q("Which layout?", ["Sidebar", "Tabs", "Single page"], header="UI")]
+        p = self.run_hook(self.ask_event(qs))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)["hookSpecificOutput"]
+        self.assertEqual(out["hookEventName"], "PermissionRequest")
+        self.assertEqual(out["decision"]["behavior"], "allow")
+        self.assertEqual(out["decision"]["updatedInput"]["questions"], qs)
+        self.assertEqual(out["decision"]["updatedInput"]["answers"], {"Which layout?": "Tabs"})
+        notif = self.wait_calls(1, "termux-notification")[0]
+        self.assertIn("proj", notif[notif.index("-t") + 1])
+
+    def test_ask_user_question_terminal_falls_back(self):
+        self.runner.on_notify = lambda argv: press(argv, "--button1-action")
+        p = self.run_hook(self.ask_event([q("A?", ["1", "2", "3", "4"])]))
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+
+    def test_ask_user_question_bridge_down_falls_back(self):
+        p = self.run_hook(self.ask_event([q("A?", ["1", "2"])]), TNOTIFY_URL="http://127.0.0.1:1")
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+
+    def test_other_permission_requests_ignored(self):
+        p = self.run_hook({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {}})
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+        self.assertEqual(self.runner.calls, [])
+
+    def test_user_prompt_submit_tells_claude_the_mode(self):
+        self.cli("mode", "desk")
+        p = self.run_hook({"hook_event_name": "UserPromptSubmit", "prompt": "hi", "cwd": "/p"})
+        ctx = json.loads(p.stdout)["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "UserPromptSubmit")
+        self.assertIn("desk", ctx["additionalContext"])
+        self.assertIn("tnotify", ctx["additionalContext"])
+        self.assertIn("choose", ctx["additionalContext"])
+
+    def test_silent_mode_disables_every_hook(self):
+        self.cli("mode", "silent")
+        events = [
+            {"hook_event_name": "Stop", "cwd": "/p", "last_assistant_message": "x"},
+            {"hook_event_name": "Notification", "message": "m", "notification_type": "permission_prompt"},
+            {"hook_event_name": "UserPromptSubmit", "prompt": "hi"},
+            self.ask_event([q("A?", ["1", "2"])]),
+        ]
+        for ev in events:
+            with self.subTest(ev=ev["hook_event_name"]):
+                p = self.run_hook(ev)
+                self.assertEqual((p.returncode, p.stdout), (0, ""))
+        time.sleep(0.3)
+        self.assertEqual(self.runner.calls, [])
+
+    def test_hooks_json_registration(self):
+        with open(os.path.join(ROOT, "hooks", "hooks.json")) as f:
+            hooks = json.load(f)["hooks"]
+        self.assertNotIn("PreToolUse", hooks)
+        perm = hooks["PermissionRequest"][0]
+        self.assertEqual(perm["matcher"], "AskUserQuestion")
+        self.assertGreaterEqual(perm["hooks"][0]["timeout"], 660)
+        for ev in ("Stop", "Notification", "UserPromptSubmit"):
+            self.assertIn("notify-hook.py", hooks[ev][0]["hooks"][0]["command"])
 
     def test_hook_disabled(self):
         self.run_hook({"hook_event_name": "Stop", "cwd": "/p", "last_assistant_message": "x"}, TNOTIFY_HOOKS="0")

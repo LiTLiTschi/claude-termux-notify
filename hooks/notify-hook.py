@@ -80,6 +80,34 @@ def build(ev):
     return None
 
 
+CONTEXT = """[claude-termux-notify] Phone mode: {mode}. {where}
+AskUserQuestion is answered on the phone automatically. For other cases use {cli}:
+- notify "text"                                   status only, no answer needed
+- ask "question"                                  free-text answer
+- choose "question" "Label=description" ...       2-4 options (--multi for several answers)
+- choose ... --html "Label=/path/mock.html"       design choices: HTML mockups in the popup
+Pick the lightest kind that fits. Run ask/choose in the background; they block until answered."""
+
+WHERE = {"desk": "The user is at their desk: questions pop up on the phone immediately.",
+         "away": "The user is away: questions arrive as phone notifications; expect slower answers."}
+
+
+def emit(event, **fields):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, **fields}}))
+
+
+def answer_questions(client, ev):
+    """PermissionRequest for AskUserQuestion: ask on the phone, allow with the answers."""
+    tool_input = ev.get("tool_input") or {}
+    timeout = float(os.environ.get("TNOTIFY_QUESTION_TIMEOUT", "600"))
+    res = client.call("/choose", {"questions": tool_input.get("questions"), "project": project_name(ev),
+                                  "timeout": timeout}, timeout=timeout + 40)
+    if res.get("status") != "answered" or not res.get("answers"):
+        return  # terminal / timeout / dismissed: Claude Code shows its own dialog
+    emit("PermissionRequest", decision={"behavior": "allow",
+                                        "updatedInput": {**tool_input, "answers": res["answers"]}})
+
+
 def main():
     if os.environ.get("TNOTIFY_HOOKS", "1") == "0":
         return
@@ -87,12 +115,25 @@ def main():
         ev = json.load(sys.stdin)
     except ValueError:
         return
+    name = ev.get("hook_event_name")
+    if name == "PermissionRequest" and ev.get("tool_name") != "AskUserQuestion":
+        return
+    client = load_client()
+    mode = client.call("/mode", timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3"))).get("mode")
+    if mode == "silent":
+        return
+    if name == "PermissionRequest":
+        return answer_questions(client, ev)
+    if name == "UserPromptSubmit":
+        cli = f'python3 "{os.path.join(HERE, "..", "bin", "tnotify")}"'
+        return emit("UserPromptSubmit", additionalContext=CONTEXT.format(
+            mode=mode, where=WHERE.get(mode, ""), cli=os.path.normpath(cli)))
     msg = build(ev)
     if not msg:
         return
     nid = "claude-" + re.sub(r"[^A-Za-z0-9_.-]", "_", project_name(ev))[:60]
-    load_client().call("/notify", {"title": msg[0], "content": msg[1], "id": nid, "priority": "high"},
-                       timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))
+    client.call("/notify", {"title": msg[0], "content": msg[1], "id": nid, "priority": "high"},
+                timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))
 
 
 if __name__ == "__main__":

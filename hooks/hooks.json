@@ -1,5 +1,5 @@
 {
-  "description": "Notify the phone when Claude finishes a turn or needs input",
+  "description": "Phone notifications and AskUserQuestion answers via the tnotify bridge (off in silent mode)",
   "hooks": {
     "Stop": [
       {
@@ -23,14 +23,25 @@
         ]
       }
     ],
-    "PreToolUse": [
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/notify-hook.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
       {
         "matcher": "AskUserQuestion",
         "hooks": [
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/notify-hook.py\"",
-            "timeout": 10
+            "timeout": 700
           }
         ]
       }

@@ -96,6 +96,8 @@ def parser():
     p.add_argument("options", nargs="+", metavar="LABEL[=DESCRIPTION]")
     p.add_argument("--header", default="")
     p.add_argument("--multi", action="store_true", help="allow several answers")
+    p.add_argument("--html", action="append", default=[], metavar="LABEL=FILE",
+                   help="HTML mockup for an option, shown in the phone popup (repeatable)")
     p.add_argument("--timeout", type=float, default=600, help="seconds to wait (0 = forever)")
 
     p = sub.add_parser("mode", help="show or set the mode (desk, away, silent)")
@@ -137,6 +139,13 @@ def run(a):
         for o in a.options:
             label, _, desc = o.partition("=")
             opts.append({"label": label.strip(), "description": desc.strip()})
+        for spec in a.html:
+            label, _, path = spec.partition("=")
+            with open(os.path.expanduser(path)) as f:
+                html = f.read()
+            for o in opts:
+                if o["label"] == label.strip():
+                    o["html"] = html
         question = {"question": a.question, "header": a.header, "multiSelect": a.multi, "options": opts}
         res = call("/choose", {"questions": [question], "timeout": a.timeout}, timeout=wait_timeout(a.timeout))
         if res.get("status") == "answered":
