@@ -51,6 +51,9 @@ Question timeout `TNOTIFY_QUESTION_TIMEOUT` (default 600 s); hook timeout 660 s.
 ## Fixes
 - `$REPLY`: Termux:API substitutes `"…"` with only `"` escaped. Actions pass it through a quoted heredoc (`<<'TNEOF'`); the bridge strips the outer quotes and unescapes `\"`. Tests reproduce this substitution exactly.
 
+## Slash commands
+Plugin commands `/tdesk`, `/taway`, `/tsilent` (in `commands/`) set the mode through the bridge (`POST /mode`, token from the client config) and print the result. `/tmode`-style status is shown by running any of them; `tnotify mode` prints the current mode.
+
 ## Widgets (`bridge/install-widgets.sh`)
 Installs into `~/.shortcuts/tasks/` (full Termux shebang, mode 700): `Claude · At desk`, `Claude · Away`, `Claude · Silent`, `Claude · Restart bridge`. Each writes the mode file and shows a toast.
 
@@ -63,4 +66,4 @@ Installs into `~/.shortcuts/tasks/` (full Termux shebang, mode 700): `Claude · 
 Units: reply unquoting; mode store; notification plan (buttons/content); `/choose` + `/mode` + `/_open` endpoints with fake runner and fake presenter; GUI presenter against a fake `termuxgui` module (widgets built, click → answer, Other, Terminal, multi-select, base64 HTML); hooks (allow output, fallback, silent); CLI payloads; widget installer in a temp `HOME`; secret scanner.
 
 ## Implementation order
-1. Secret scanner + git hook. 2. Reply fix. 3. Mode store + `/mode` + CLI. 4. Notification plan + `/choose` (away). 5. GUI presenter + persistent connection + desk delivery + `/_open`. 6. Hooks. 7. Widgets. 8. README/skill, live device test.
+1. Secret scanner + git hook. 2. Reply fix. 3. Mode store + `/mode` + CLI + `/tdesk` `/taway` `/tsilent` commands. 4. Notification plan + `/choose` (away). 5. GUI presenter + persistent connection + desk delivery + `/_open`. 6. Hooks. 7. Widgets. 8. README/skill, live device test.

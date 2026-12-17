@@ -1,2 +1,8 @@
 __pycache__/
 *.pyc
+# never commit local credentials or runtime state
+*.env
+.env*
+token
+config
+*.log
