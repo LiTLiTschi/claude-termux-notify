@@ -56,6 +56,13 @@ def num(v, default):
         return default
 
 
+def unquote_reply(body):
+    """Undo Termux:API's direct-reply quoting: "text with \" inside" -> text with " inside."""
+    if len(body) >= 2 and body[0] == '"' and body[-1] == '"':
+        return body[1:-1].replace('\\"', '"')
+    return body
+
+
 class Pending:
     def __init__(self):
         self.event = threading.Event()
@@ -110,10 +117,17 @@ class Bridge:
             argv += ["--vibrate", s(v, 100) if isinstance(v, str) else "200,100,200"]
         return self.fire(argv)
 
-    def _cb(self, rid, nonce, status, body_expr):
-        # Executed by Termux:API through a shell; $REPLY holds the typed text for reply buttons.
+    def _cb(self, rid, nonce, status, reply=False):
+        """Shell action for a notification button, run by Termux:API with sh -c.
+
+        For reply buttons Termux:API replaces the literal $REPLY with the typed text wrapped
+        in double quotes (only " escaped). A quoted heredoc keeps the shell from expanding
+        it; the bridge removes the quoting again in unquote_reply()."""
         url = f"http://127.0.0.1:{self.port}/_reply/{rid}?k={nonce}&s={status}"
-        return f"{which('curl')} -s -m 5 -X POST --data-binary {body_expr} '{url}'"
+        curl = f"{which('curl')} -s -m 5 -X POST"
+        if reply:
+            return f"{curl} --data-binary @- '{url}' <<'TNOTIFY_EOF'\n$REPLY\nTNOTIFY_EOF"
+        return f"{curl} --data-binary '' '{url}'"
 
     def ask(self, d):
         rid = secrets.token_hex(8)
@@ -125,9 +139,9 @@ class Bridge:
         argv = [
             which("termux-notification"), "--id", nid, "--ongoing", "--priority", "high",
             "-t", s(d.get("title") or "Claude asks"), "-c", s(d.get("content")),
-            "--button1", "Reply", "--button1-action", self._cb(rid, p.nonce, "reply", '"$REPLY"'),
-            "--button2", "OK", "--button2-action", self._cb(rid, p.nonce, "dismissed", "''"),
-            "--on-delete", self._cb(rid, p.nonce, "dismissed", "''"),
+            "--button1", "Reply", "--button1-action", self._cb(rid, p.nonce, "reply", reply=True),
+            "--button2", "OK", "--button2-action", self._cb(rid, p.nonce, "dismissed"),
+            "--on-delete", self._cb(rid, p.nonce, "dismissed"),
         ]
         try:
             rc, _, err = self.run(argv, timeout=60)
@@ -147,7 +161,7 @@ class Bridge:
         if not p or not hmac.compare_digest(p.nonce, nonce or ""):
             return 404, {"ok": False, "error": "unknown request"}
         if not p.event.is_set():
-            p.reply = body
+            p.reply = unquote_reply(body)
             p.status = status if status in ("reply", "dismissed") else "reply"
             p.event.set()
         return 200, {"ok": True}

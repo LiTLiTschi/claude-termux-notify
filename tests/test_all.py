@@ -49,12 +49,19 @@ class FakeRunner:
         return 0, "", ""
 
 
+def termux_shell_escape(text):
+    """What Termux:API's NotificationAPI does to a direct reply before substituting $REPLY."""
+    return '"' + text.replace('"', '\\"') + '"'
+
+
 def press(argv, button, typed=None):
-    """Run a notification button's action through sh, like Termux:API does."""
+    """Run a notification button's action through sh, exactly like Termux:API does:
+    the literal $REPLY in the action is replaced by the escaped reply, then sh -c runs it."""
     action = argv[argv.index(button) + 1]
     env = dict(os.environ)
+    env.pop("REPLY", None)
     if typed is not None:
-        env["REPLY"] = typed
+        action = action.replace("$REPLY", termux_shell_escape(typed))
 
     def go():
         time.sleep(0.2)
@@ -132,6 +139,11 @@ class BridgeTests(Base):
         self.assertEqual(self.cli("ask", "Which branch?", "--timeout", "10")[:2], (0, typed))
         self.wait_calls(1, "termux-notification-remove")
         self.assertEqual(self.bridge.pending, {})
+
+    def test_ask_reply_with_spaces_and_shell_characters(self):
+        typed = 'hello world "quoted" $HOME and \x60id\x60 ; rm -rf x'
+        self.runner.on_notify = lambda argv: press(argv, "--button1-action", typed=typed)
+        self.assertEqual(self.cli("ask", "q", "--timeout", "10")[:2], (0, typed))
 
     def test_ask_ok_and_swipe(self):
         self.runner.on_notify = lambda argv: press(argv, "--button2-action")
