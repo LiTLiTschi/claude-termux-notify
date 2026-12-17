@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,9 @@ def press(argv, button, typed=None):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        mode_file = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "mode")
+        if os.path.exists(mode_file):
+            os.unlink(mode_file)
         self.runner = FakeRunner()
         self.httpd, self.bridge = bridge_mod.serve("127.0.0.1", 0, TOKEN, run=self.runner)
         threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
@@ -202,6 +206,59 @@ class BridgeTests(Base):
             self.assertEqual(self.cli("health")[0], 0)
         finally:
             os.unlink(path)
+
+
+class ModeTests(Base):
+    def mode_file(self):
+        return os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "mode")
+
+    def test_default_mode_is_away(self):
+        self.assertEqual(self.cli("mode")[:2], (0, "away"))
+
+    def test_set_mode_persists_to_file(self):
+        self.assertEqual(self.cli("mode", "desk")[:2], (0, "desk"))
+        self.assertEqual(self.cli("mode")[1], "desk")
+        with open(self.mode_file()) as f:
+            self.assertEqual(f.read().strip(), "desk")
+
+    def test_mode_file_written_by_widget_is_used(self):
+        with open(self.mode_file(), "w") as f:
+            f.write("silent\n")
+        self.assertEqual(self.cli("mode")[1], "silent")
+
+    def test_invalid_mode_rejected(self):
+        self.assertEqual(self.raw("/mode", b'{"mode":"party"}'), 400)
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.cli("mode", "party")
+
+    def test_garbage_in_mode_file_falls_back_to_away(self):
+        with open(self.mode_file(), "w") as f:
+            f.write("???")
+        self.assertEqual(self.cli("mode")[1], "away")
+
+    def test_mode_requires_token(self):
+        self.assertEqual(self.raw("/mode", b'{"mode":"desk"}', token="nope"), 401)
+
+
+class SlashCommandTests(Base):
+    def run_command_file(self, name):
+        path = os.path.join(ROOT, "commands", name + ".md")
+        with open(path) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("---\n"), "needs frontmatter")
+        self.assertIn("description:", text.split("---")[1])
+        m = re.search(r"!\x60([^\x60]+)\x60", text)
+        self.assertIsNotNone(m, "needs an inline !-command")
+        cmd = m.group(1).replace("${CLAUDE_PLUGIN_ROOT}", ROOT)
+        return subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=20)
+
+    def test_mode_commands_switch_mode(self):
+        for name, mode in (("tdesk", "desk"), ("tsilent", "silent"), ("taway", "away")):
+            with self.subTest(name=name):
+                p = self.run_command_file(name)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(mode, p.stdout)
+                self.assertEqual(self.cli("mode")[1], mode)
 
 
 class HookTests(Base):

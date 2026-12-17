@@ -91,6 +91,8 @@ def parser():
     p.add_argument("text")
     p = sub.add_parser("vibrate")
     p.add_argument("-d", "--duration-ms", type=int, default=500)
+    p = sub.add_parser("mode", help="show or set the mode (desk, away, silent)")
+    p.add_argument("set", nargs="?", choices=["desk", "away", "silent"])
     p = sub.add_parser("remove", help="remove a notification by id")
     p.add_argument("id")
     return ap
@@ -123,6 +125,9 @@ def run(a):
         if a.widget == "confirm":
             return res, "yes" if res.get("text") == "yes" else "no"
         return res, res.get("text", "")
+    if a.cmd == "mode":
+        res = call("/mode", {"mode": a.set}, timeout=10) if a.set else call("/mode", timeout=10)
+        return res, res.get("mode", "")
     if a.cmd == "toast":
         return call("/toast", {"text": a.text}, timeout=20), "sent"
     if a.cmd == "vibrate":

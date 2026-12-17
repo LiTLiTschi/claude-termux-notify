@@ -21,6 +21,30 @@ CONFIG_DIR = os.path.expanduser(os.environ.get("TNOTIFY_CONFIG_DIR", "~/.config/
 DIALOG_WIDGETS = {"confirm", "text", "radio", "checkbox", "spinner", "date", "time", "counter"}
 PRIORITIES = {"min", "low", "default", "high", "max"}
 MAX_BODY = 64 * 1024
+MODES = ("desk", "away", "silent")
+DEFAULT_MODE = "away"
+
+
+def mode_path():
+    return os.path.join(CONFIG_DIR, "mode")
+
+
+def read_mode():
+    """Current mode; the file may also be written directly by Termux:Widget scripts."""
+    try:
+        with open(mode_path()) as f:
+            m = f.read().strip()
+    except OSError:
+        return DEFAULT_MODE
+    return m if m in MODES else DEFAULT_MODE
+
+
+def write_mode(mode):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = mode_path() + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(mode + "\n")
+    os.replace(tmp, mode_path())
 
 
 def load_token():
@@ -233,9 +257,13 @@ def make_handler(bridge):
             return ok
 
         def do_GET(self):
-            if urllib.parse.urlsplit(self.path).path == "/health":
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/health":
                 if self._authed():
                     self._send(200, {"ok": True, "version": VERSION})
+            elif path == "/mode":
+                if self._authed():
+                    self._send(200, {"ok": True, "mode": read_mode()})
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 
@@ -251,6 +279,17 @@ def make_handler(bridge):
                 code, obj = bridge.deliver(u.path[len("/_reply/"):], q.get("k", [""])[0],
                                            q.get("s", ["reply"])[0], raw.decode("utf-8", "replace").strip())
                 return self._send(code, obj)
+            if u.path == "/mode":
+                if not self._authed():
+                    return
+                try:
+                    mode = json.loads(raw or b"{}").get("mode")
+                except (ValueError, AttributeError):
+                    mode = None
+                if mode not in MODES:
+                    return self._send(400, {"ok": False, "error": f"mode must be one of {list(MODES)}"})
+                write_mode(mode)
+                return self._send(200, {"ok": True, "mode": mode})
             name = Bridge.ROUTES.get(u.path)
             if not name:
                 return self._send(404, {"ok": False, "error": "not found"})
