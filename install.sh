@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# claude-termux-notify installer for Termux.
+#   curl -fsSL https://raw.githubusercontent.com/LiTLiTschi/claude-termux-notify/main/install.sh | bash
+# Options: --yes (accept all defaults, no prompts)
+# Env: TNOTIFY_DIR (clone target, default ~/claude-termux-notify), TNOTIFY_VENV (default ~/.venv)
+set -u
+
+REPO_URL="https://github.com/LiTLiTschi/claude-termux-notify"
+MARK_START="# >>> claude-termux-notify >>>"
+MARK_END="# <<< claude-termux-notify <<<"
+ASSUME_YES=0
+[ "${1:-}" = "--yes" ] && ASSUME_YES=1
+
+say() { printf '\033[1;33m==>\033[0m %s\n' "$*"; }
+ok() { printf '    %s\n' "$*"; }
+
+# Prompts read from TNOTIFY_INPUT (tests), else /dev/tty (works with curl | bash), else defaults.
+HAVE_INPUT=0
+if [ "$ASSUME_YES" = 0 ]; then
+  if [ -n "${TNOTIFY_INPUT:-}" ]; then
+    exec 3<"$TNOTIFY_INPUT" && HAVE_INPUT=1
+  elif { exec 3</dev/tty; } 2>/dev/null; then
+    HAVE_INPUT=1
+  fi
+fi
+
+ask() { # ask "question" default(y|n) -> 0 for yes
+  local q="$1" def="$2" hint ans=""
+  [ "$def" = y ] && hint="[Y/n]" || hint="[y/N]"
+  if [ "$HAVE_INPUT" = 1 ]; then
+    printf '\033[1m?\033[0m %s %s ' "$q" "$hint"
+    IFS= read -r ans <&3 || ans=""
+    [ -t 3 ] || echo "$ans"
+  else
+    printf '\033[1m?\033[0m %s %s (default)\n' "$q" "$hint"
+  fi
+  ans=$(printf '%s' "${ans:-$def}" | tr 'A-Z' 'a-z')
+  case "$ans" in y|yes|j|ja) return 0 ;; *) return 1 ;; esac
+}
+
+# --- 1. packages --------------------------------------------------------------
+say "claude-termux-notify installer"
+if ask "Install/update Termux packages (termux-api python curl git)?" y; then
+  pkg install -y termux-api python curl git
+fi
+ok "Also install the Termux:API and Termux:GUI apps (same source as Termux: F-Droid or GitHub)."
+
+# --- 2. get the code ----------------------------------------------------------
+src="${BASH_SOURCE[0]:-}"
+if [ -n "$src" ] && [ -f "$(dirname "$src")/bridge/tnotify-bridge.py" ]; then
+  DIR=$(cd "$(dirname "$src")" && pwd)
+else
+  DIR="${TNOTIFY_DIR:-$HOME/claude-termux-notify}"
+  if [ -d "$DIR/.git" ]; then
+    say "Updating $DIR"; git -C "$DIR" pull --ff-only || ok "update failed; using existing checkout"
+  else
+    say "Cloning into $DIR"; git clone --depth 1 "$REPO_URL" "$DIR" || { echo "clone failed" >&2; exit 1; }
+  fi
+fi
+BRIDGE="$DIR/bridge/tnotify-bridge.py"
+ok "code: $DIR"
+
+# --- 3. native popups ---------------------------------------------------------
+VENV="${TNOTIFY_VENV:-$HOME/.venv}"
+if ask "Enable native popups (Python venv $VENV with termuxgui)?" y; then
+  [ -x "$VENV/bin/python3" ] || python3 -m venv "$VENV"
+  "$VENV/bin/python3" -m pip install --upgrade termuxgui || ok "pip install failed; popups fall back to termux-dialog"
+fi
+
+# --- 4. old insecure nc bridge ------------------------------------------------
+for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+  [ -f "$rc" ] || continue
+  if grep -Eq '^[^#]*termux-api-bridge\.sh' "$rc"; then
+    if ask "Disable the old nc/eval bridge (termux-api-bridge.sh) in $(basename "$rc")? It runs anything sent to port 7878." y; then
+      sed -i -E 's/^([^#]*termux-api-bridge\.sh.*)$/# \1/' "$rc"
+      pkill -f termux-api-bridge.sh 2>/dev/null || true
+      pkill -f "nc -l -p 7878" 2>/dev/null || true
+      ok "commented out in $rc"
+    fi
+  fi
+done
+
+# --- 5. autostart -------------------------------------------------------------
+block() {
+  cat <<EOF
+$MARK_START
+if ! pgrep -f "tnotify-bridge.py" >/dev/null 2>&1; then
+  mkdir -p "\$HOME/.config/tnotify"
+  (python3 "$BRIDGE" >> "\$HOME/.config/tnotify/bridge.log" 2>&1 &)
+fi
+$MARK_END
+EOF
+}
+install_block() { # rc file
+  local rc="$1" tmp
+  tmp=$(mktemp)
+  [ -f "$rc" ] && awk -v s="$MARK_START" -v e="$MARK_END" '$0==s{skip=1} !skip{print} $0==e{skip=0}' "$rc" > "$tmp"
+  block >> "$tmp"
+  cat "$tmp" > "$rc" && rm -f "$tmp"
+  ok "autostart added to $rc"
+}
+for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+  if [ "$rc" = "$HOME/.zshrc" ] && [ ! -f "$rc" ]; then continue; fi
+  if ask "Start the bridge automatically from $(basename "$rc")?" y; then
+    install_block "$rc"
+  fi
+  if [ -f "$rc" ] && awk -v s="$MARK_START" -v e="$MARK_END" '$0==s{skip=1} !skip && /tnotify-bridge\.py/ && !/^[[:space:]]*#/{f=1} $0==e{skip=0} END{exit !f}' "$rc"; then
+    ok "note: $rc has another tnotify-bridge.py line outside the managed block; remove it to avoid starting twice."
+  fi
+done
+
+# --- 6. widgets ---------------------------------------------------------------
+if ask "Install Termux:Widget buttons (At desk / Away / Silent / Restart bridge)?" y; then
+  sh "$DIR/bridge/install-widgets.sh"
+fi
+
+# --- 7. start -----------------------------------------------------------------
+if ask "Start (or restart) the bridge now?" y; then
+  if pgrep -f "tnotify-bridge.py" >/dev/null 2>&1; then
+    pkill -f tnotify-bridge.py; sleep 1
+  fi
+  mkdir -p "$HOME/.config/tnotify"
+  (python3 "$BRIDGE" >> "$HOME/.config/tnotify/bridge.log" 2>&1 &)
+  ok "bridge started; log: ~/.config/tnotify/bridge.log"
+fi
+
+# --- 8. Claude Code plugin ----------------------------------------------------
+if command -v claude >/dev/null 2>&1; then
+  if ask "Install the Claude Code plugin now?" y; then
+    claude plugin marketplace add LiTLiTschi/claude-termux-notify || ok "marketplace add failed"
+    claude plugin install claude-termux-notify@claude-termux-notify || ok "plugin install failed"
+  fi
+fi
+
+cat <<EOF
+
+Done. In Claude Code (if not installed above):
+  /plugin marketplace add LiTLiTschi/claude-termux-notify
+  /plugin install claude-termux-notify@claude-termux-notify
+Modes: /tdesk  /taway  /tsilent      Check: python3 $DIR/bin/tnotify health
+Claude on another machine? Token: python3 $BRIDGE --print-token
+EOF
