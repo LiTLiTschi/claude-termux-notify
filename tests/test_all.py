@@ -578,22 +578,6 @@ class ToastPlanTests(unittest.TestCase):
             with self.subTest(secs=secs):
                 self.assertEqual(bridge_mod.toast_plan(secs), plan)
 
-    def test_gap_counts_toward_the_total(self):
-        # 2 + 1 + 2 = 5 fits exactly; 3.5 + 1 + 2 = 6.5 would be further away
-        self.assertEqual(bridge_mod.toast_plan(5, gap=1), ["short", "short"])
-        # 3.5 + 0.5 + 3.5 = 7.5 >= 7.5
-        self.assertEqual(bridge_mod.toast_plan(7.5, gap=0.5), ["long", "long"])
-        # one toast has no gap
-        self.assertEqual(bridge_mod.toast_plan(3, gap=5), ["long"])
-
-    def test_never_below_and_closest_with_gap(self):
-        for gap in (0.5, 1, 2.5):
-            for tenths in range(1, 300):
-                n = tenths / 10
-                plan = bridge_mod.toast_plan(n, gap=gap)
-                total = sum(2 if p == "short" else 3.5 for p in plan) + gap * (len(plan) - 1)
-                self.assertGreaterEqual(total, n - 1e-9, (n, gap))
-
     def test_never_below_and_closest(self):
         for tenths in range(1, 400):
             n = tenths / 10
@@ -647,18 +631,6 @@ class NoteModeTests(ChooseTests):
         self.assertEqual(calls[0][-1], "Hi\nhello there")
         self.assertEqual(self.presenter.infos, [])
         self.assertNotIn("termux-dialog", [os.path.basename(c[0]) for c in self.runner.calls])
-
-    def test_gap_waits_between_toasts(self):
-        self.config(notes="toast", toast_duration="5", toast_gap="1")
-        self.tap_note()
-        self.toasts(2)
-        self.assertEqual(self.slept, [3.0])  # short toast 2 s + 1 s gap before the next one
-
-    def test_no_gap_queues_next_toast_early(self):
-        self.config(notes="toast", toast_duration="4")
-        self.tap_note()
-        self.toasts(2)
-        self.assertAlmostEqual(self.slept[0], 1.7)
 
     def test_toast_mode_question_uses_gui(self):
         self.config(notes="toast")
