@@ -67,6 +67,38 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ls \"${TNOTIFY_STATE_DIR:-$HOME/.cache/tnotify}/shown/\" 2>/dev/null | grep -q . && python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/notify-hook.py\"; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/notify-hook.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ls \"${TNOTIFY_STATE_DIR:-$HOME/.cache/tnotify}/shown/\" 2>/dev/null | grep -q . && python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/notify-hook.py\"; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

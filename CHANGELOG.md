@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Notifications go away when they are stale:** a question answered in the terminal is cancelled on the phone (new `POST /cancel {session}`, sent by a `PostToolUse` hook for `AskUserQuestion`; the bridge also cancels when the waiting client disconnects). "Done" / "needs input" are removed once Claude is busy again (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`; shell-guarded so nothing runs while no notification is shown).
 - **`settle` setting** (`tnotify config`, default 10 s): "Claude done" is sent only after Claude has stayed quiet that long, so a turn that is followed right away by another (background task results, queued messages) no longer notifies. The Stop hook defers to a detached checker and returns at once.
 - **`notes` setting** (`popup` / `toast`): show a tapped notification's text as a toast instead of a popup; questions then use only the Termux:GUI popup, and a red error toast explains when it cannot open (no termux-dialog Yes/No fallback).
 - **`toast_duration`** (seconds): toasts are chained from Android's 2 s / 3.5 s toasts, the closest total that is not shorter. **`toast_gap`** (seconds, default 0) puts a pause between them, counted toward the total.
