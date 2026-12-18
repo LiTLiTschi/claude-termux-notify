@@ -49,6 +49,7 @@ class Presenter:
         self._by_aid = {}
         self._by_rid = {}
         self._infos = {}       # aid -> (activity, ok button id)
+        self.on_state = None   # called with True / False when the connection comes up / goes down
 
     # ---- connection ---------------------------------------------------
     def start(self):
@@ -74,6 +75,7 @@ class Presenter:
                 continue
             self.conn = conn
             self._ready.set()
+            self._state(True)
             try:
                 for ev in conn.events():
                     if self._stopped.is_set():
@@ -84,11 +86,19 @@ class Presenter:
             finally:
                 self._ready.clear()
                 self.conn = None
+                self._state(False)
                 with self._ui:
                     lost = list(self._by_rid.values())
                 for d in lost:
                     self._finish(d, "dismissed", {}, close=False)
             self._stopped.wait(self.retry_delay)
+
+    def _state(self, up):
+        if self.on_state:
+            try:
+                self.on_state(up)
+            except Exception:
+                pass
 
     # ---- popups -------------------------------------------------------
     def present(self, rid, questions, deliver):

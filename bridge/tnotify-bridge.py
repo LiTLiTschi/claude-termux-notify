@@ -166,6 +166,45 @@ def settle_seconds():
     return v if 0 <= v <= 600 else SETTLE_DEFAULT
 
 
+TOAST_SHORT, TOAST_LONG = 2.0, 3.5  # Android's only toast lengths (LENGTH_SHORT / LENGTH_LONG)
+
+
+def toast_plan(seconds):
+    """Short/long toasts shown one after another: the total closest to `seconds`, never below it
+    (ties: fewer toasts). Long ones first."""
+    if seconds <= 0:
+        return []
+    best = None
+    for longs in range(int(seconds // TOAST_LONG) + 2):
+        rest = max(0.0, seconds - longs * TOAST_LONG)
+        shorts = int(-(-rest // TOAST_SHORT))  # ceil
+        total = longs * TOAST_LONG + shorts * TOAST_SHORT
+        key = (total, longs + shorts)
+        if longs + shorts and (best is None or key < best[0]):
+            best = (key, longs, shorts)
+    return ["long"] * best[1] + ["short"] * best[2]
+
+
+def note_mode():
+    """popup: a tapped notification opens a popup (termux-dialog without Termux:GUI); toast: it shows a toast."""
+    return "toast" if phone_config().get("TNOTIFY_NOTES") == "toast" else "popup"
+
+
+def toast_seconds():
+    try:
+        v = float(phone_config().get("TNOTIFY_TOAST_DURATION", "5"))
+    except ValueError:
+        return 5.0
+    return v if 0 < v <= 120 else 5.0
+
+
+DEBUG_LEVELS = {"off": 0, "error": 1, "all": 2}
+
+
+def debug_level():
+    return DEBUG_LEVELS.get(phone_config().get("TNOTIFY_DEBUG", "off"), 0)
+
+
 def parse_pattern(v):
     """'200,100,200' -> [200, 100, 200] (on, off, on, ...); None if it is not a valid pattern."""
     if not isinstance(v, str) or not v or not all(p.strip().isdigit() for p in v.split(",")):
@@ -228,11 +267,47 @@ class Bridge:
         self.channel_ok = None  # None: not tried yet
         self.channel_lock = threading.Lock()
         self.vibrate_lock = threading.Lock()
+        self.toast_lock = threading.Lock()
+        if presenter is not None and hasattr(presenter, "on_state"):
+            presenter.on_state = lambda up: self.log("info", "Termux:GUI " + ("connected" if up else "disconnected"))
 
     @staticmethod
     def _run(argv, timeout=None):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return p.returncode, p.stdout, p.stderr
+
+    # ---- toasts and debug log ------------------------------------------
+    def show_toast(self, text, error=False):
+        """Show `text` for the toast_duration setting, made of short/long toasts (see toast_plan)."""
+        threading.Thread(target=self._play_toast, args=(text, error, toast_seconds()), daemon=True).start()
+
+    def _play_toast(self, text, error, seconds):
+        with self.toast_lock:  # one message at a time; Android drops toasts past 5 queued per app
+            plan = toast_plan(seconds)
+            for i, kind in enumerate(plan):
+                argv = [which("termux-toast")] + (["-s"] if kind == "short" else []) + (["-b", "red"] if error else [])
+                try:
+                    self.run(argv + [s(text, 1000)], timeout=30)
+                except Exception as e:
+                    print(f"[tnotify] termux-toast error: {e}", file=sys.stderr)
+                    return
+                if i + 1 < len(plan):  # queue the next one just before this one ends, so there is no gap
+                    self.sleep(max(0.0, (TOAST_SHORT if kind == "short" else TOAST_LONG) - 0.3))
+
+    def log(self, level, msg, toast=False):
+        """Bridge log line; also a toast on the phone when the debug setting asks for it (or `toast`)."""
+        print(f"[tnotify] {level}: {msg}", file=sys.stderr)
+        wanted = DEBUG_LEVELS["error" if level == "error" else "all"]
+        if toast or debug_level() >= wanted:
+            self.show_toast(f"tnotify {level}: {msg}" if level == "error" else f"tnotify: {msg}", error=level == "error")
+
+    def gui_problem(self):
+        """Why the Termux:GUI popup cannot be used right now ("" if it can)."""
+        if self.presenter is None:
+            return "Termux:GUI is off (popups off, --no-gui, or the termuxgui module is missing)"
+        if not getattr(self.presenter, "ready", False):
+            return "Termux:GUI is not connected (is the Termux:GUI app installed?)"
+        return ""
 
     def ensure_channel(self):
         """Create the notification channel once (re-creating an existing one changes nothing)."""
@@ -256,8 +331,7 @@ class Bridge:
             # Termux:API reports failures on stdout with exit code 0
             if rc == 0 and (not out.strip() or "Created channel" in out):
                 return True
-        print("[tnotify] cannot create notification channel; custom vibration uses the default channel",
-              file=sys.stderr)
+        self.log("error", "cannot create notification channel; custom vibration uses the default channel")
         return False
 
     def post(self, argv, pattern=None, timeout=60):
@@ -287,7 +361,7 @@ class Bridge:
                 try:
                     self.run([which("termux-vibrate"), "-d", str(ms)], timeout=10)
                 except Exception as e:
-                    print(f"[tnotify] termux-vibrate error: {e}", file=sys.stderr)
+                    self.log("error", f"termux-vibrate: {e}")
                     return
                 if i + 1 < len(pattern):
                     self.sleep(max(0.0, ms / 1000 - (time.monotonic() - start)))
@@ -298,9 +372,9 @@ class Bridge:
             try:
                 rc, _, err = (self.post(argv, pattern, timeout) if pattern else self.run(argv, timeout=timeout))
                 if rc != 0:
-                    print(f"[tnotify] {os.path.basename(argv[0])} failed: {(err or '').strip()}", file=sys.stderr)
+                    self.log("error", f"{os.path.basename(argv[0])} failed: {(err or '').strip() or f'exit {rc}'}")
             except Exception as e:
-                print(f"[tnotify] {os.path.basename(argv[0])} error: {e}", file=sys.stderr)
+                self.log("error", f"{os.path.basename(argv[0])}: {e}")
         threading.Thread(target=go, daemon=True).start()
         return 202, {"ok": True, "queued": True}
 
@@ -318,11 +392,16 @@ class Bridge:
         return rid, nonce
 
     def _show_note(self, note):
-        if self._gui_ready():
+        if note_mode() == "toast":
+            self.log("info", "showing notification text as a toast")
+            return self.show_toast(f"{note['title']}\n{note['text']}")
+        problem = self.gui_problem()
+        if not problem:
             try:
                 return self.presenter.info(None, note["title"], note["text"])
-            except Exception:
-                pass
+            except Exception as e:
+                problem = f"Termux:GUI popup failed: {e}"
+        self.log("error", f"{problem}; using termux-dialog")
         self.run([which("termux-dialog"), "confirm", "-t", note["title"], "-i", note["text"]], timeout=600)
 
     def notify(self, d):
@@ -343,6 +422,7 @@ class Bridge:
             pattern = pattern or [200, 100, 200]
         else:
             pattern = configured_vibration()
+        self.log("info", f"notification: {title[:60]}")
         return self.fire(argv, pattern=pattern)
 
     def _cb(self, rid, nonce, status, reply=False, index=None):
@@ -380,6 +460,13 @@ class Bridge:
         return self.presenter is not None and getattr(self.presenter, "ready", False)
 
     def _question(self, questions, timeout, notification):
+        self.log("info", f"question: {questions[0]['question'][:60]}")
+        status, answers, p = self._ask_questions(questions, timeout, notification)
+        self.log("error" if status == "error" else "info",
+                 f"question {status}" + (f": {answers.get('error')}" if status == "error" else ""))
+        return status, answers, p
+
+    def _ask_questions(self, questions, timeout, notification):
         """Shared flow for ask/choose. Desk mode with a ready popup shows it directly; otherwise
         a notification is posted (its text opens the popup). Returns (status, answers, pending)."""
         rid, p = self._new_pending(questions)
@@ -432,15 +519,23 @@ class Bridge:
             return 202, {"ok": True}
         if not p or not hmac.compare_digest(p.nonce, nonce or "") or not p.questions:
             return 404, {"ok": False, "error": "unknown request"}
-        target = self._present_popup if self._gui_ready() else self._dialog_fallback
+        target = self._present_popup if self._gui_ready() else self._no_popup
         threading.Thread(target=target, args=(rid, p), daemon=True).start()
         return 202, {"ok": True}
 
     def _present_popup(self, rid, p):
         try:
             self.presenter.present(rid, p.questions, self._popup_cb(p))
-        except Exception:
-            self._dialog_fallback(rid, p)
+        except Exception as e:
+            self._no_popup(rid, p, f"Termux:GUI popup failed: {e}")
+
+    def _no_popup(self, rid, p, problem=None):
+        """The question popup cannot be shown: termux-dialog (notes=popup) or an error toast (notes=toast)."""
+        problem = problem or self.gui_problem()
+        if note_mode() == "toast":
+            return self.log("error", f"{problem}. Answer with the notification buttons or in the terminal.", toast=True)
+        self.log("error", f"{problem}; using termux-dialog")
+        self._dialog_fallback(rid, p)
 
     def _dialog_value(self, argv):
         rc, out, _ = self.run(argv, timeout=600)

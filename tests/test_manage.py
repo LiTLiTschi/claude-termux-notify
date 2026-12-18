@@ -237,5 +237,25 @@ class SettleSettingTests(ManageBase):
                 self.assertNotEqual(self.tn("config", "set", "settle", v).returncode, 0)
 
 
+class NoteSettingTests(ManageBase):
+    def test_defaults(self):
+        for name, value in (("notes", "popup"), ("toast_duration", "5"), ("debug", "off")):
+            with self.subTest(name=name):
+                self.assertEqual(self.tn("config", "get", name).stdout.strip(), value)
+
+    def test_valid_values(self):
+        for name, value in (("notes", "toast"), ("notes", "popup"), ("toast_duration", "2"),
+                            ("toast_duration", "7.5"), ("debug", "error"), ("debug", "all"), ("debug", "off")):
+            with self.subTest(name=name, value=value):
+                self.assertEqual(self.tn("config", "set", name, value).returncode, 0)
+                self.assertEqual(self.tn("config", "get", name).stdout.strip(), value)
+
+    def test_invalid_rejected(self):
+        for name, value in (("notes", "dialog"), ("toast_duration", "0"), ("toast_duration", "121"),
+                            ("toast_duration", "abc"), ("debug", "verbose")):
+            with self.subTest(name=name, value=value):
+                self.assertNotEqual(self.tn("config", "set", name, value).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

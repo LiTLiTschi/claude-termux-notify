@@ -100,9 +100,21 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 Settings: `autostart` (on/off, edits your login shell's rc file), `connection` (local / lan / reverse-ssh), `server` (user@host),
 `port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`: on, off, on, ... in ms; see below), `sound` (on/off), `popups` (on/off),
 `idle` (when "done" is sent: `turn` = every turn, or any combination of `agents`, `shells`; a checkbox list in the menu),
-`settle` (seconds Claude must stay quiet before "done" is sent, default `10`; `0` = at once).
+`settle` (seconds Claude must stay quiet before "done" is sent, default `10`; `0` = at once),
+`notes` (`popup` or `toast`, see below), `toast_duration` (seconds, default `5`), `debug` (`off` / `error` / `all`).
 **Custom vibration:** Android 8+ ignores a notification's own vibration pattern, so with a pattern set the bridge posts notifications on its own channel `Claude-tnotify` and plays the pattern itself with `termux-vibrate` (a silent ringer stays silent). Turn vibration off for that channel once (Settings > Apps > Termux:API > Notifications > Claude-tnotify), otherwise the default buzz plays on top. Applies to "done" and question notifications. `vibrate off` changes nothing.
 Example for a reverse SSH tunnel: `tnotify config set connection reverse-ssh; tnotify config set server liu@192.168.178.2; tnotify restart`.
+
+**Popups or toasts** (`notes`): with `popup` (default), tapping a notification opens its full text in a Termux:GUI
+popup, or a `termux-dialog` when Termux:GUI is unavailable (that dialog always has No/Yes buttons; they do nothing).
+With `toast`, the text is shown as a toast instead, and questions use only the Termux:GUI popup: if it cannot
+open, a red error toast says why, and you answer with the notification buttons or in the terminal.
+Android toasts last only 2 s or 3.5 s, so a toast of `toast_duration` seconds is a row of them whose total is
+the closest to that value but never shorter (5 → 3.5 + 2, 6 → 3 × 2, 7 → 2 × 3.5).
+
+**Debug** (`debug`): `error` shows every bridge error as a red toast (popup failures and why, failed Termux:API
+calls, channel problems); `all` also shows normal events (notification sent, question asked/answered, Termux:GUI
+connected/disconnected). Everything is also written to the bridge log.
 
 Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--print-token]`, `bridge/tnotify-tunnel.sh user@server`,
 `bridge/install-widgets.sh`.

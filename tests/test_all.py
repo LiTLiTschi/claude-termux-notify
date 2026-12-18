@@ -567,6 +567,145 @@ class DialogFallbackTests(ChooseTests):
         self.assertEqual(self.choose([q("A?", ["1", "2"])], timeout=1)["status"], "timeout")
 
 
+class ToastPlanTests(unittest.TestCase):
+    """A toast of N seconds is made of short (2 s) and long (3.5 s) toasts: the total closest to N, never below."""
+
+    def test_plans(self):
+        for secs, plan in [(1, ["short"]), (2, ["short"]), (3, ["long"]), (3.5, ["long"]), (4, ["short", "short"]),
+                           (5, ["long", "short"]), (6, ["short", "short", "short"]), (7, ["long", "long"]),
+                           (9, ["long", "long", "short"]), (0, [])]:
+            with self.subTest(secs=secs):
+                self.assertEqual(bridge_mod.toast_plan(secs), plan)
+
+    def test_never_below_and_closest(self):
+        for tenths in range(1, 400):
+            n = tenths / 10
+            plan = bridge_mod.toast_plan(n)
+            total = sum(2 if p == "short" else 3.5 for p in plan)
+            self.assertGreaterEqual(total, n)
+            self.assertLess(total - n, 2, n)
+
+
+class NoteModeTests(ChooseTests):
+    """notes=toast: plain notification text as a toast; questions only in the GUI popup, never termux-dialog."""
+    gui = True
+
+    def make_presenter(self):
+        return FakePresenter(ready=self.gui)
+
+    def setUp(self):
+        super().setUp()
+        self.cfgfile = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "config")
+        self.addCleanup(lambda: os.path.exists(self.cfgfile) and os.unlink(self.cfgfile))
+        self.slept = []
+        self.bridge.sleep = self.slept.append
+
+    def config(self, **kv):
+        with open(self.cfgfile, "w") as f:
+            f.writelines(f"TNOTIFY_{k.upper()}={v}\n" for k, v in kv.items())
+
+    def toasts(self, n=1):
+        return self.wait_calls(n, "termux-toast")
+
+    def tap_note(self, text="hello there", title="Hi"):
+        self.cli("notify", text, "-t", title)
+        press(self.wait_calls(1, "termux-notification")[0], "--action")
+
+    def test_popup_mode_is_default(self):
+        self.tap_note()
+        deadline = time.time() + 5
+        while not self.presenter.infos and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.presenter.infos, [("Hi", "hello there")])
+
+    def test_toast_mode_shows_note_as_toasts_for_duration(self):
+        self.config(notes="toast", toast_duration="5")
+        self.tap_note()
+        self.toasts(2)
+        time.sleep(0.2)
+        calls = self.wait_calls(1, "termux-toast")
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("-s", calls[0])          # long first ...
+        self.assertIn("-s", calls[1])             # ... then short: 3.5 + 2 = 5.5 >= 5
+        self.assertEqual(calls[0][-1], "Hi\nhello there")
+        self.assertEqual(self.presenter.infos, [])
+        self.assertNotIn("termux-dialog", [os.path.basename(c[0]) for c in self.runner.calls])
+
+    def test_toast_mode_question_uses_gui(self):
+        self.config(notes="toast")
+        self.presenter.on_present = answer_later("answered", {"A?": "2"})
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        self.assertEqual(self.choose([q("A?", ["1", "2"])])["answers"], {"A?": "2"})
+
+
+class NoteModeNoGuiTests(NoteModeTests):
+    gui = False
+
+    def test_popup_mode_is_default(self):
+        self.tap_note()
+        self.assertEqual(self.wait_calls(1, "termux-dialog")[0][1], "confirm")
+
+    def test_toast_mode_question_without_gui_shows_error_toast(self):
+        self.config(notes="toast", toast_duration="2")
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        res = self.choose([q("A?", ["1", "2"])], timeout=1)
+        self.assertEqual(res["status"], "timeout")
+        toast = self.toasts(1)[0]
+        self.assertIn("-s", toast)
+        self.assertEqual(toast[toast.index("-b") + 1], "red")
+        self.assertIn("Termux:GUI", toast[-1])
+        self.assertNotIn("termux-dialog", [os.path.basename(c[0]) for c in self.runner.calls])
+
+    def test_toast_mode_question_uses_gui(self):
+        pass
+
+    def test_toast_mode_note_without_gui_still_toasts(self):
+        self.config(notes="toast", toast_duration="2")
+        self.tap_note()
+        self.assertEqual(self.toasts(1)[0][-1], "Hi\nhello there")
+
+
+class DebugTests(NoteModeTests):
+    gui = False
+
+    def test_off_by_default_no_toasts(self):
+        self.cli("notify", "x")
+        self.wait_calls(1, "termux-notification")
+        time.sleep(0.3)
+        self.assertEqual([c for c in self.runner.calls if os.path.basename(c[0]) == "termux-toast"], [])
+
+    def test_error_level_toasts_errors_in_red(self):
+        self.config(debug="error", toast_duration="2")
+        self.bridge.log("error", "boom")
+        toast = self.toasts(1)[0]
+        self.assertEqual((toast[toast.index("-b") + 1], toast[-1]), ("red", "tnotify error: boom"))
+        self.bridge.log("info", "fine")
+        time.sleep(0.3)
+        self.assertEqual(len([c for c in self.runner.calls if os.path.basename(c[0]) == "termux-toast"]), 1)
+
+    def test_all_level_toasts_info_too(self):
+        self.config(debug="all", toast_duration="2")
+        self.cli("notify", "x")
+        toast = self.toasts(1)[0]
+        self.assertNotIn("-b", toast)
+        self.assertIn("notification", toast[-1])
+
+    def test_popup_fallback_is_logged_as_error(self):
+        self.config(debug="error", toast_duration="2")
+        self.tap_note()
+        self.wait_calls(1, "termux-dialog")
+        self.assertIn("Termux:GUI", self.toasts(1)[0][-1])
+
+    def test_popup_mode_is_default(self):
+        pass
+
+    def test_toast_mode_question_uses_gui(self):
+        pass
+
+    def test_toast_mode_shows_note_as_toasts_for_duration(self):
+        pass
+
+
 class GuiStartupTests(unittest.TestCase):
     def test_make_presenter_uses_termuxgui_when_importable(self):
         sys.path.insert(0, os.path.join(ROOT, "tests"))

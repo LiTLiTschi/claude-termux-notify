@@ -1,10 +1,13 @@
 # Changelog
 
 ## Unreleased
+- **`settle` setting** (`tnotify config`, default 10 s): "Claude done" is sent only after Claude has stayed quiet that long, so a turn that is followed right away by another (background task results, queued messages) no longer notifies. The Stop hook defers to a detached checker and returns at once.
+- **`notes` setting** (`popup` / `toast`): show a tapped notification's text as a toast instead of a popup; questions then use only the Termux:GUI popup, and a red error toast explains when it cannot open (no termux-dialog Yes/No fallback).
+- **`toast_duration`** (seconds): toasts are chained from Android's 2 s / 3.5 s toasts, the closest total that is not shorter.
+- **`debug` setting** (`off` / `error` / `all`): bridge errors (and with `all`, normal events) as toasts on the phone.
 - Fix: a custom `vibrate` pattern now takes effect. Android 8+ ignores `--vibrate` on Termux:API's fixed notification channel, so the bridge posts on its own channel `Claude-tnotify` (created on first use) and plays the pattern with `termux-vibrate`. Mute that channel's own vibration once in Android settings (Termux:API > Notifications > Claude-tnotify); `tnotify config set vibrate` reminds you. Without channel support it falls back to `--vibrate`. `vibrate off` is unchanged.
 
 ## 0.2.0 (2026-12-17)
-- **`settle` setting** (`tnotify config`, default 10 s): "Claude done" is sent only after Claude has stayed quiet that long, so a turn that is followed right away by another (background task results, queued messages) no longer notifies. The Stop hook defers to a detached checker and returns at once.
 - **`idle` setting** (`tnotify config`, multi-select): hold "Claude done" while background **agents** and/or background **shells** still run. Agents are tracked with `SubagentStart`/`SubagentStop`; shells are detected among Claude's child processes. The phone sends the setting to the hooks through `GET /mode`.
 - **`tnotify config` / `start` / `stop` / `restart` / `status` on the phone:** settings for autostart, connection (local / lan / reverse-ssh), server, ports, vibration, sound and popups. Processes are fully detached, with PID files in ``/.config/tnotify/`. The installer links `tnotify` into `$PREFIX/bin`.
 - Tapping any notification opens a popup with its full text (Claude's whole last message for "done").
