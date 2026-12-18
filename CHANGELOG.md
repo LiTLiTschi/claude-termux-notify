@@ -7,6 +7,8 @@
 - **`toast_duration`** (seconds): toasts are chained from Android's 2 s / 3.5 s toasts, the closest total that is not shorter.
 - **`debug` setting** (`off` / `error` / `all`): bridge errors (and with `all`, normal events) as toasts on the phone.
 - Fix: a custom `vibrate` pattern now takes effect. Android 8+ ignores `--vibrate` on Termux:API's fixed notification channel, so the bridge posts on its own channel `Claude-tnotify` (created on first use) and plays the pattern with `termux-vibrate`. Mute that channel's own vibration once in Android settings (Termux:API > Notifications > Claude-tnotify); `tnotify config set vibrate` reminds you. Without channel support it falls back to `--vibrate`. `vibrate off` is unchanged.
+- **`permission` setting** (`tnotify config set permission off`): turns off the "⏳ Claude needs your permission" notifications. Other notifications are unaffected.
+- Fix: AskUserQuestion no longer also triggers a "Claude needs your permission" notification. Claude Code sends one a few seconds after the question starts, but the question is already on the phone.
 
 ## 0.2.0 (2026-12-17)
 - **`idle` setting** (`tnotify config`, multi-select): hold "Claude done" while background **agents** and/or background **shells** still run. Agents are tracked with `SubagentStart`/`SubagentStop`; shells are detected among Claude's child processes. The phone sends the setting to the hooks through `GET /mode`.

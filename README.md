@@ -98,7 +98,8 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 | `tnotify start` / `stop` / `restart` / `status` | Control the bridge and, with `connection reverse-ssh`, the tunnel |
 
 Settings: `autostart` (on/off, edits your login shell's rc file), `connection` (local / lan / reverse-ssh), `server` (user@host),
-`port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`: on, off, on, ... in ms; see below), `sound` (on/off), `popups` (on/off),
+`port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`: on, off, on, ... in ms; see below), `sound` (on/off),
+`permission` (on/off: "Claude needs your permission" notifications), `popups` (on/off),
 `idle` (when "done" is sent: `turn` = every turn, or any combination of `agents`, `shells`; a checkbox list in the menu),
 `settle` (seconds Claude must stay quiet before "done" is sent, default `10`; `0` = at once),
 `notes` (`popup` or `toast`, see below), `toast_duration` (seconds, default `5`), `debug` (`off` / `error` / `all`).
@@ -129,7 +130,7 @@ Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--p
 | `PostToolUse` for `AskUserQuestion` | The question was answered (e.g. in the terminal): the phone question is cancelled, its notification removed and its popup closed |
 | `Stop` | ✅ Claude done · *project*, plus the first line of the reply. Sent only after Claude stayed quiet for `settle` seconds, and held back while background work selected by `idle` still runs |
 | `SubagentStart` / `SubagentStop` | Local bookkeeping of running agents per session (for `idle agents`); never notifies |
-| `Notification` (except idle) | ⏳ Claude needs input · *project* |
+| `Notification` (except idle) | ⏳ Claude needs input · *project*. Permission prompts are skipped with `permission off`, and always while an AskUserQuestion is being asked on the phone |
 
 **What counts as idle** (`tnotify config set idle agents,shells` on the phone): with `agents`, "done" waits until no
 background agent of that session is running; with `shells`, until no background shell started by Claude's Bash tool

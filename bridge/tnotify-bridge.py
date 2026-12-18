@@ -220,6 +220,11 @@ def configured_vibration():
     return parse_pattern(vib) if vib != "off" else None
 
 
+def permission_notifications():
+    """Whether "Claude needs your permission" notifications are wanted (tnotify config permission)."""
+    return phone_config().get("TNOTIFY_PERMISSION", "on") != "off"
+
+
 def notification_defaults():
     """Phone settings (tnotify config) applied to every notification: sound (vibration: see Bridge.post)."""
     return ["--sound"] if phone_config().get("TNOTIFY_SOUND") == "on" else []
@@ -750,7 +755,8 @@ def make_handler(bridge):
             elif path == "/mode":
                 if self._authed():
                     self._send(200, {"ok": True, "mode": read_mode(), "idle": idle_conditions(),
-                                     "settle": settle_seconds()})
+                                     "settle": settle_seconds(),
+                                     "permission": permission_notifications()})
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 

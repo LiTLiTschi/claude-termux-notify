@@ -34,6 +34,7 @@ SETTINGS = [
     ("remote_port", "7878", _port, "port on the server (reverse-ssh)", "restart"),
     ("vibrate", "off", lambda v: v == "off" or bool(re.match(r"^\d+(,\d+)*$", v)), "off or ms pattern like 200,100,200", "now"),
     ("sound", "off", lambda v: v in ONOFF, "on/off", "now"),
+    ("permission", "on", lambda v: v in ONOFF, "on/off ('Claude needs your permission' notifications)", "now"),
     ("popups", "on", lambda v: v in ONOFF, "on/off (Termux:GUI popups)", "restart"),
 ]
 IDLE_CONDITIONS = [("agents", "no background agents running"), ("shells", "no background shells running")]

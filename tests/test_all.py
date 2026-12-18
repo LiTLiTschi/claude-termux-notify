@@ -907,6 +907,9 @@ class HookTests(Base):
         self.assertEqual(c, "Which DB? (+1 more)")
 
     def run_hook(self, ev, **env):
+        if not hasattr(self, "state"):
+            self.state = tempfile.mkdtemp()
+        env.setdefault("TNOTIFY_STATE_DIR", self.state)
         return subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")],
                               input=json.dumps(ev), text=True, capture_output=True,
                               env=dict(os.environ, **env), timeout=20)
@@ -1001,6 +1004,99 @@ class HookTests(Base):
         p = subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")], input="not json",
                            text=True, capture_output=True, timeout=20)
         self.assertEqual(p.returncode, 0)
+
+
+class PermissionTests(Base):
+    """'Claude needs your permission' notifications: phone setting and AskUserQuestion suppression."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = tempfile.mkdtemp()
+        self.cfgfile = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "config")
+        self.addCleanup(lambda: os.path.exists(self.cfgfile) and os.unlink(self.cfgfile))
+
+    def set_permission(self, value):
+        with open(self.cfgfile, "w") as f:
+            f.write(f"TNOTIFY_PERMISSION={value}\n")
+
+    def run_hook(self, ev, **env):
+        env.setdefault("TNOTIFY_STATE_DIR", self.state)
+        return subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")],
+                              input=json.dumps(ev), text=True, capture_output=True,
+                              env=dict(os.environ, **env), timeout=20)
+
+    def perm(self, session="s1", message="Claude needs your permission to use Bash"):
+        p = self.run_hook({"hook_event_name": "Notification", "session_id": session, "cwd": "/p",
+                           "message": message, "notification_type": "permission_prompt"})
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+
+    def notified(self):
+        time.sleep(0.4)
+        return len([c for c in self.runner.calls if os.path.basename(c[0]) == "termux-notification"])
+
+    def write_marker(self, active, age, session="s1"):
+        os.makedirs(os.path.join(self.state, "asking"), exist_ok=True)
+        with open(os.path.join(self.state, "asking", session), "w") as f:
+            json.dump({"active": active, "t": time.time() - age}, f)
+
+    def test_mode_reports_permission_setting(self):
+        self.assertIs(client.call("/mode")["permission"], True)
+        self.set_permission("off")
+        self.assertIs(client.call("/mode")["permission"], False)
+
+    def test_permission_off_skips_only_permission_prompts(self):
+        self.set_permission("off")
+        self.perm()
+        self.assertEqual(self.notified(), 0)
+        self.run_hook({"hook_event_name": "Notification", "session_id": "s1", "cwd": "/p",
+                       "message": "Claude Code needs your input", "notification_type": "elicitation_dialog"})
+        self.run_hook({"hook_event_name": "Stop", "session_id": "s1", "cwd": "/p", "last_assistant_message": "x"})
+        self.assertEqual(self.notified(), 2)
+
+    def test_permission_on_by_default(self):
+        self.perm()
+        self.assertEqual(self.notified(), 1)
+
+    def test_ask_user_question_permission_message_skipped(self):
+        self.perm(message="Claude needs your permission to use AskUserQuestion")
+        self.assertEqual(self.notified(), 0)
+
+    def test_skipped_while_question_is_on_the_phone(self):
+        self.write_marker(True, 120)
+        self.perm()
+        self.assertEqual(self.notified(), 0)
+        self.perm(session="other")
+        self.assertEqual(self.notified(), 1)
+
+    def test_skipped_shortly_after_question_ends_then_back(self):
+        self.write_marker(False, 5)
+        self.perm()
+        self.assertEqual(self.notified(), 0)
+        self.write_marker(False, 120)
+        self.perm()
+        self.assertEqual(self.notified(), 1)
+
+    def test_stale_active_marker_expires(self):
+        self.write_marker(True, 10_000)
+        self.perm()
+        self.assertEqual(self.notified(), 1)
+
+    def test_question_hook_marks_session_while_waiting(self):
+        seen = {}
+
+        def on_notify(argv):
+            with open(os.path.join(self.state, "asking", "s1")) as f:
+                seen["during"] = json.load(f)["active"]
+            press(argv, "--button2-action")
+
+        self.runner.on_notify = on_notify
+        p = self.run_hook({"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
+                           "session_id": "s1", "cwd": "/p",
+                           "tool_input": {"questions": [q("A?", ["x", "y", "z"])]}})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(seen["during"])
+        with open(os.path.join(self.state, "asking", "s1")) as f:
+            self.assertFalse(json.load(f)["active"])
 
 
 class IdleTests(Base):

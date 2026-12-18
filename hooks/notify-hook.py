@@ -178,6 +178,53 @@ def background_shells():
     return found
 
 
+# ---- AskUserQuestion in progress --------------------------------------------------------------
+# While our PermissionRequest hook waits for the phone, Claude Code fires a "Claude needs your
+# permission to use AskUserQuestion" Notification after a few seconds. The question is already on
+# the phone, so that notification is suppressed while a question runs and shortly after it ends.
+ASK_GRACE = 30  # seconds after the question hook ended
+PERMISSION_TYPES = ("permission_prompt", "worker_permission_prompt")
+
+
+def _ask_file(session):
+    return os.path.join(state_dir(), "asking", re.sub(r"[^A-Za-z0-9_.-]", "_", session or "none"))
+
+
+def mark_asking(session, active):
+    path = _ask_file(session)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"active": active, "t": time.time()}, f)
+    except OSError:
+        pass
+
+
+def asking(session, max_active):
+    try:
+        with open(_ask_file(session)) as f:
+            data = json.load(f)
+        age = time.time() - float(data["t"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return age < (max_active if data.get("active") else ASK_GRACE)
+
+
+def question_timeout():
+    return float(os.environ.get("TNOTIFY_QUESTION_TIMEOUT", "600"))
+
+
+def skip_permission(ev, state):
+    """True when a permission Notification must not be sent."""
+    if ev.get("hook_event_name") != "Notification" or ev.get("notification_type") not in PERMISSION_TYPES:
+        return False
+    if state.get("permission") is False:
+        return True  # turned off on the phone: tnotify config set permission off
+    if "AskUserQuestion" in (ev.get("message") or ""):
+        return True
+    return asking(ev.get("session_id"), question_timeout() + 60)
+
+
 def busy(ev, conditions):
     """Why the session is not idle yet, or "" when 'done' may be sent."""
     if "agents" in conditions and running_agents(ev.get("session_id")):
@@ -304,9 +351,14 @@ def emit(event, **fields):
 def answer_questions(client, ev):
     """PermissionRequest for AskUserQuestion: ask on the phone, allow with the answers."""
     tool_input = ev.get("tool_input") or {}
-    timeout = float(os.environ.get("TNOTIFY_QUESTION_TIMEOUT", "600"))
-    res = client.call("/choose", {"questions": tool_input.get("questions"), "project": project_name(ev),
-                                  "timeout": timeout, "session": ev.get("session_id") or ""}, timeout=timeout + 40)
+    timeout = question_timeout()
+    mark_asking(ev.get("session_id"), True)
+    try:
+        res = client.call("/choose", {"questions": tool_input.get("questions"), "project": project_name(ev),
+                                      "timeout": timeout, "session": ev.get("session_id") or ""},
+                          timeout=timeout + 40)
+    finally:
+        mark_asking(ev.get("session_id"), False)
     if res.get("status") != "answered" or not res.get("answers"):
         return  # terminal / timeout / dismissed: Claude Code shows its own dialog
     emit("PermissionRequest", decision={"behavior": "allow",
@@ -372,6 +424,8 @@ def main():
         cli = f'python3 "{os.path.join(HERE, "..", "bin", "tnotify")}"'
         return emit("UserPromptSubmit", additionalContext=CONTEXT.format(
             mode=mode, where=WHERE.get(mode, ""), cli=os.path.normpath(cli)))
+    if skip_permission(ev, state):
+        return
     if name == "Stop" and not ev.get("stop_hook_active"):
         seconds = settle_time(state)
         if seconds > 0:
