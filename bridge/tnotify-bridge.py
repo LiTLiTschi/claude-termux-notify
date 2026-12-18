@@ -131,8 +131,8 @@ def plan_notification(questions, project="Claude"):
     return {"title": title, "content": "\n".join(lines).strip(), "buttons": buttons}
 
 
-def notification_defaults():
-    """Phone settings (tnotify config) applied to every notification: vibration and sound."""
+def phone_config():
+    """TNOTIFY_* settings written by tnotify config (~/.config/tnotify/config)."""
     vals = {}
     try:
         with open(os.path.join(CONFIG_DIR, "config")) as f:
@@ -141,6 +141,21 @@ def notification_defaults():
                 vals[k] = v.strip().strip("'\"")
     except OSError:
         pass
+    return vals
+
+
+IDLE_CONDITIONS = ("agents", "shells")
+
+
+def idle_conditions():
+    """Background work that must be finished before 'Claude done' is sent (empty: every turn)."""
+    parts = {p.strip() for p in phone_config().get("TNOTIFY_IDLE", "").split(",")}
+    return [c for c in IDLE_CONDITIONS if c in parts]
+
+
+def notification_defaults():
+    """Phone settings (tnotify config) applied to every notification: vibration and sound."""
+    vals = phone_config()
     extra = []
     vib = vals.get("TNOTIFY_VIBRATE", "off")
     if vib and vib != "off" and all(p.isdigit() for p in vib.split(",")):
@@ -504,7 +519,7 @@ def make_handler(bridge):
                     self._send(200, {"ok": True, "version": VERSION})
             elif path == "/mode":
                 if self._authed():
-                    self._send(200, {"ok": True, "mode": read_mode()})
+                    self._send(200, {"ok": True, "mode": read_mode(), "idle": idle_conditions()})
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 

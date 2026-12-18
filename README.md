@@ -98,7 +98,8 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 | `tnotify start` / `stop` / `restart` / `status` | Control the bridge and, with `connection reverse-ssh`, the tunnel |
 
 Settings: `autostart` (on/off, edits your login shell's rc file), `connection` (local / lan / reverse-ssh), `server` (user@host),
-`port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`), `sound` (on/off), `popups` (on/off).
+`port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`), `sound` (on/off), `popups` (on/off),
+`idle` (when "done" is sent: `turn` = every turn, or any combination of `agents`, `shells`; a checkbox list in the menu).
 Example for a reverse SSH tunnel: `tnotify config set connection reverse-ssh; tnotify config set server liu@192.168.178.2; tnotify restart`.
 
 Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--print-token]`, `bridge/tnotify-tunnel.sh user@server`,
@@ -110,8 +111,14 @@ Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--p
 |---|---|
 | `PermissionRequest` for `AskUserQuestion` | Asks on the phone and fills in Claude's answers; otherwise the terminal dialog shows |
 | `UserPromptSubmit` | Tells Claude the current mode and the `tnotify` commands |
-| `Stop` | ✅ Claude done · *project*, plus the first line of the reply |
+| `Stop` | ✅ Claude done · *project*, plus the first line of the reply. Held back while background work selected by `idle` still runs |
+| `SubagentStart` / `SubagentStop` | Local bookkeeping of running agents per session (for `idle agents`); never notifies |
 | `Notification` (except idle) | ⏳ Claude needs input · *project* |
+
+**What counts as idle** (`tnotify config set idle agents,shells` on the phone): with `agents`, "done" waits until no
+background agent of that session is running; with `shells`, until no background shell started by Claude's Bash tool
+is running (found by scanning Claude's child processes for shell snapshots, a heuristic that needs `/proc`).
+When the background work ends, Claude gets a new turn, and that turn's Stop sends the notification. "Needs input" is never held back.
 
 Set `TNOTIFY_HOOKS=0` to disable the hooks, and `TNOTIFY_QUESTION_TIMEOUT` (seconds) to change how long a question waits.
 

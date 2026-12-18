@@ -180,5 +180,44 @@ class ProcessTests(ManageBase):
         self.assertIn("bridge: running", self.tn("status").stdout)
 
 
+class IdleSettingTests(ManageBase):
+    def test_default_is_turn(self):
+        self.assertEqual(self.tn("config", "get", "idle").stdout.strip(), "turn")
+
+    def test_multi_value_is_normalised(self):
+        self.assertEqual(self.tn("config", "set", "idle", "shells,agents").returncode, 0)
+        self.assertEqual(self.tn("config", "get", "idle").stdout.strip(), "agents,shells")
+        self.assertIn("TNOTIFY_IDLE=agents,shells", self.config_text())
+        self.tn("config", "set", "idle", "shells")
+        self.assertEqual(self.tn("config", "get", "idle").stdout.strip(), "shells")
+        self.tn("config", "set", "idle", "turn")
+        self.assertEqual(self.tn("config", "get", "idle").stdout.strip(), "turn")
+
+    def test_invalid_rejected(self):
+        for v in ("agents,cats", "turn,agents", ""):
+            with self.subTest(v=v):
+                self.assertNotEqual(self.tn("config", "set", "idle", v).returncode, 0)
+
+    def test_menu_toggles_conditions(self):
+        n = str(self.idle_number())
+        p = self.tn("config", input=f"{n}\n1\n2\n\n\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("[x] agents", p.stdout)
+        self.assertEqual(self.tn("config", "get", "idle").stdout.strip(), "agents,shells")
+        self.tn("config", input=f"{n}\n1\n\n\n")
+        self.assertEqual(self.tn("config", "get", "idle").stdout.strip(), "shells")
+        self.tn("config", input=f"{n}\n2\n\n\n")
+        self.assertEqual(self.tn("config", "get", "idle").stdout.strip(), "turn")
+
+    def idle_number(self):
+        for line in self.tn("config", "show").stdout.splitlines():
+            pass
+        p = self.tn("config", input="\n")
+        for line in p.stdout.splitlines():
+            if " idle " in f" {line} ":
+                return int(line.strip().split(")")[0])
+        self.fail(p.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

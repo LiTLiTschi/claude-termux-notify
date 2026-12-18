@@ -36,6 +36,31 @@ SETTINGS = [
     ("sound", "off", lambda v: v in ONOFF, "on/off", "now"),
     ("popups", "on", lambda v: v in ONOFF, "on/off (Termux:GUI popups)", "restart"),
 ]
+IDLE_CONDITIONS = [("agents", "no background agents running"), ("shells", "no background shells running")]
+
+
+def _idle_parts(v):
+    return [p.strip() for p in v.split(",")]
+
+
+def _idle_ok(v):
+    if v == "turn":
+        return True
+    parts = _idle_parts(v)
+    names = [c for c, _ in IDLE_CONDITIONS]
+    return bool(v) and all(p in names for p in parts) and len(set(parts)) == len(parts)
+
+
+def _idle_norm(v):
+    if v == "turn":
+        return v
+    chosen = set(_idle_parts(v))
+    return ",".join(c for c, _ in IDLE_CONDITIONS if c in chosen)
+
+
+SETTINGS.append(("idle", "turn", _idle_ok,
+                 "when 'done' is sent: turn (every turn) or any of agents,shells", "now"))
+NORMALISE = {"idle": _idle_norm}
 BY_NAME = {s[0]: s for s in SETTINGS}
 
 
@@ -80,6 +105,7 @@ def set_value(name, value):
     value = value.strip()
     if not check(value):
         raise Error(f"invalid value for {name}: '{value}' (expected {hint})")
+    value = NORMALISE.get(name, lambda v: v)(value)
     if name == "autostart":
         set_autostart(value == "on")
     key = _env_key(name) + "="
@@ -303,6 +329,28 @@ def _msg(name, applies):
     return f"{name} = {get(name)}" + ("   (applies after: tnotify restart)" if applies == "restart" else "")
 
 
+def _pick_idle():
+    """Checkbox list for the idle setting; returns the new value, or None on EOF."""
+    cur = get("idle")
+    chosen = set() if cur == "turn" else set(_idle_parts(cur))
+    print("'Claude done' is sent when the turn ends and every checked condition holds"
+          " (none checked: every turn).")
+    while True:
+        for i, (c, desc) in enumerate(IDLE_CONDITIONS, 1):
+            print(f"  {i}) [{'x' if c in chosen else ' '}] {c.ljust(7)} {desc}")
+        try:
+            pick = input("Toggle (number, Enter to save): ").strip()
+        except EOFError:
+            print()
+            return None
+        if not pick:
+            return ",".join(c for c, _ in IDLE_CONDITIONS if c in chosen) or "turn"
+        if pick.isdigit() and 1 <= int(pick) <= len(IDLE_CONDITIONS):
+            chosen ^= {IDLE_CONDITIONS[int(pick) - 1][0]}
+        else:
+            print("invalid choice")
+
+
 def menu():
     while True:
         print()
@@ -319,6 +367,12 @@ def menu():
             print("invalid choice")
             continue
         name, _, _, hint, _ = SETTINGS[int(choice) - 1]
+        if name == "idle":
+            value = _pick_idle()
+            if value is None:
+                return
+            print(_msg(name, set_value(name, value)))
+            continue
         try:
             value = input(f"New value for {name} [{get(name)}] ({hint}): ").strip()
         except EOFError:

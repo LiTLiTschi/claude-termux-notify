@@ -67,3 +67,13 @@ Units: reply unquoting; mode store; notification plan (buttons/content); `/choos
 
 ## Implementation order
 1. Secret scanner + git hook. 2. Reply fix. 3. Mode store + `/mode` + CLI + `/tdesk` `/taway` `/tsilent` commands. 4. Notification plan + `/choose` (away). 5. GUI presenter + persistent connection + desk delivery + `/_open`. 6. Hooks. 7. Widgets. 8. README/skill, live device test.
+
+## Idle conditions (added 2026-12-18)
+- Phone setting `idle`: `turn` (default) or a set of `agents`, `shells`, stored as `TNOTIFY_IDLE=agents,shells`.
+  The menu shows it as a checkbox list. `GET /mode` returns `{"mode", "idle": [...]}`.
+- `SubagentStart`/`SubagentStop` hooks keep `{agent_id: started}` per session in `~/.cache/tnotify/agents/<session>.json`
+  (`TNOTIFY_STATE_DIR`). Entries older than 6 h are ignored. These hooks never call the bridge and run in every mode.
+- On `Stop`, if a selected condition is still busy, nothing is sent. The background work finishing gives Claude a new turn,
+  and that turn's Stop notifies. `Notification` ("needs input") is never held.
+- Shells: direct children of the Claude process (found by walking up the hook's parents, or `TNOTIFY_CLAUDE_PID`)
+  whose command line contains `/shell-snapshots/`, excluding the hook's own ancestors.

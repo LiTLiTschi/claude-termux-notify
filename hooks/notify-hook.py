@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -80,6 +81,110 @@ def build(ev):
     return None
 
 
+# ---- idle tracking: background agents (SubagentStart/Stop) and background shells -------------
+AGENT_TTL = 6 * 3600  # forget agents whose SubagentStop never arrived
+
+
+def state_dir():
+    return os.path.expanduser(os.environ.get("TNOTIFY_STATE_DIR", "~/.cache/tnotify"))
+
+
+def _agents_file(session):
+    return os.path.join(state_dir(), "agents", re.sub(r"[^A-Za-z0-9_.-]", "_", session or "none") + ".json")
+
+
+def _load_agents(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return {k: float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def track_agent(ev):
+    path = _agents_file(ev.get("session_id"))
+    agents = _load_agents(path)
+    aid = str(ev.get("agent_id") or "")
+    if ev.get("hook_event_name") == "SubagentStart":
+        agents[aid] = time.time()
+    else:
+        agents.pop(aid, None)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(agents, f)
+    os.replace(tmp, path)
+
+
+def running_agents(session):
+    now = time.time()
+    return [a for a, t in _load_agents(_agents_file(session)).items() if now - t < AGENT_TTL]
+
+
+def _stat(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return fields[0], int(fields[1])  # state, ppid
+    except (OSError, IndexError, ValueError):
+        return None, 0
+
+
+def _cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+CLAUDE_CMD = re.compile(r"(^|/)claude(\s|$)|/claude/versions/|claude-code")
+
+
+def claude_pid():
+    """The Claude Code process this hook runs under (walks up the parents)."""
+    if os.environ.get("TNOTIFY_CLAUDE_PID"):
+        return int(os.environ["TNOTIFY_CLAUDE_PID"])
+    pid = os.getppid()
+    for _ in range(12):
+        if pid <= 1:
+            return None
+        if CLAUDE_CMD.search(_cmdline(pid).split(" ", 1)[0]):
+            return pid
+        pid = _stat(pid)[1]
+    return None
+
+
+def background_shells():
+    """Heuristic: shells Claude's Bash tool started (they source a shell snapshot) that still run
+    when the turn ends. Foreground commands have finished by then; our own ancestors don't count."""
+    parent = claude_pid()
+    if not parent or not os.path.isdir("/proc"):
+        return []
+    mine, pid = set(), os.getpid()
+    while pid > 1 and pid not in mine:
+        mine.add(pid)
+        pid = _stat(pid)[1]
+    found = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) in mine:
+            continue
+        state, ppid = _stat(int(d))
+        if ppid == parent and state not in (None, "Z") and "/shell-snapshots/" in _cmdline(int(d)):
+            found.append(int(d))
+    return found
+
+
+def busy(ev, conditions):
+    """Why the session is not idle yet, or "" when 'done' may be sent."""
+    if "agents" in conditions and running_agents(ev.get("session_id")):
+        return "background agents"
+    if "shells" in conditions and background_shells():
+        return "background shells"
+    return ""
+
+
 CONTEXT = """[claude-termux-notify] Phone mode: {mode}. {where}
 AskUserQuestion is answered on the phone automatically. For other cases use {cli}:
 - notify "text"                                   status only, no answer needed
@@ -116,10 +221,13 @@ def main():
     except ValueError:
         return
     name = ev.get("hook_event_name")
+    if name in ("SubagentStart", "SubagentStop"):
+        return track_agent(ev)  # local bookkeeping only, in every mode
     if name == "PermissionRequest" and ev.get("tool_name") != "AskUserQuestion":
         return
     client = load_client()
-    mode = client.call("/mode", timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3"))).get("mode")
+    state = client.call("/mode", timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))
+    mode = state.get("mode")
     if mode == "silent":
         return
     if name == "PermissionRequest":
@@ -128,6 +236,8 @@ def main():
         cli = f'python3 "{os.path.join(HERE, "..", "bin", "tnotify")}"'
         return emit("UserPromptSubmit", additionalContext=CONTEXT.format(
             mode=mode, where=WHERE.get(mode, ""), cli=os.path.normpath(cli)))
+    if name == "Stop" and busy(ev, state.get("idle") or []):
+        return  # Claude gets a new turn when the background work ends; that Stop notifies
     msg = build(ev)
     if not msg:
         return

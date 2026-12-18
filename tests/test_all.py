@@ -684,5 +684,129 @@ class HookTests(Base):
         self.assertEqual(p.returncode, 0)
 
 
+class IdleTests(Base):
+    """idle setting (phone config TNOTIFY_IDLE): which background work keeps "done" from being sent."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = tempfile.mkdtemp()
+        self.cfgfile = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "config")
+        self.addCleanup(lambda: os.path.exists(self.cfgfile) and os.unlink(self.cfgfile))
+
+    def set_idle(self, value):
+        with open(self.cfgfile, "w") as f:
+            f.write(f"TNOTIFY_IDLE={value}\n")
+
+    def run_hook(self, ev, **env):
+        env.setdefault("TNOTIFY_STATE_DIR", self.state)
+        env.setdefault("TNOTIFY_CLAUDE_PID", str(os.getpid()))
+        return subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")],
+                              input=json.dumps(ev), text=True, capture_output=True,
+                              env=dict(os.environ, **env), timeout=20)
+
+    def agent(self, kind, aid="a1", session="s1"):
+        p = self.run_hook({"hook_event_name": kind, "session_id": session, "agent_id": aid,
+                           "agent_type": "general-purpose", "cwd": "/p"})
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+
+    def stop(self, session="s1"):
+        return self.run_hook({"hook_event_name": "Stop", "session_id": session, "cwd": "/p",
+                              "last_assistant_message": "done"})
+
+    def notified(self):
+        time.sleep(0.4)
+        return len([c for c in self.runner.calls if os.path.basename(c[0]) == "termux-notification"])
+
+    def bg_shell(self):
+        p = subprocess.Popen(["sh", "-c", ": /x/.claude/shell-snapshots/snapshot-bash-1.sh; sleep 30; true"])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def test_mode_reports_idle_conditions(self):
+        with urllib.request.urlopen(urllib.request.Request(
+                self.url + "/mode", headers={"Authorization": "Bearer " + TOKEN})) as r:
+            self.assertEqual(json.load(r)["idle"], [])
+        self.set_idle("shells,agents,bogus")
+        self.assertEqual(client.call("/mode")["idle"], ["agents", "shells"])
+
+    def test_agent_hooks_are_local_and_quiet(self):
+        self.cli("mode", "silent")
+        self.agent("SubagentStart")
+        self.agent("SubagentStop")
+        self.assertEqual(self.runner.calls, [])
+
+    def test_default_turn_ignores_background_agents(self):
+        self.agent("SubagentStart")
+        self.stop()
+        self.assertEqual(self.notified(), 1)
+
+    def test_running_agent_holds_done_until_it_stops(self):
+        self.set_idle("agents")
+        self.agent("SubagentStart")
+        self.assertEqual((self.stop().returncode, self.notified()), (0, 0))
+        self.agent("SubagentStop")
+        self.stop()
+        self.assertEqual(self.notified(), 1)
+
+    def test_agents_are_per_session(self):
+        self.set_idle("agents")
+        self.agent("SubagentStart", session="other")
+        self.stop(session="s1")
+        self.assertEqual(self.notified(), 1)
+
+    def test_stale_agent_entries_expire(self):
+        self.set_idle("agents")
+        self.agent("SubagentStart")
+        path = os.path.join(self.state, "agents", "s1.json")
+        with open(path) as f:
+            data = json.load(f)
+        with open(path, "w") as f:
+            json.dump({k: v - 7 * 3600 for k, v in data.items()}, f)
+        self.stop()
+        self.assertEqual(self.notified(), 1)
+
+    def test_background_shell_holds_done(self):
+        self.set_idle("shells")
+        p = self.bg_shell()
+        time.sleep(0.2)
+        self.stop()
+        self.assertEqual(self.notified(), 0)
+        p.kill()
+        p.wait()
+        self.stop()
+        self.assertEqual(self.notified(), 1)
+
+    def test_only_selected_conditions_count(self):
+        self.set_idle("agents")
+        self.bg_shell()
+        time.sleep(0.2)
+        self.stop()
+        self.assertEqual(self.notified(), 1)
+
+    def test_both_conditions(self):
+        self.set_idle("agents,shells")
+        self.agent("SubagentStart")
+        self.stop()
+        self.assertEqual(self.notified(), 0)
+        self.agent("SubagentStop")
+        self.bg_shell()
+        time.sleep(0.2)
+        self.stop()
+        self.assertEqual(self.notified(), 0)
+
+    def test_needs_input_is_never_held(self):
+        self.set_idle("agents,shells")
+        self.agent("SubagentStart")
+        self.run_hook({"hook_event_name": "Notification", "session_id": "s1", "message": "perm",
+                       "notification_type": "permission_prompt", "cwd": "/p"})
+        self.assertEqual(self.notified(), 1)
+
+    def test_hooks_json_registers_agent_events(self):
+        with open(os.path.join(ROOT, "hooks", "hooks.json")) as f:
+            hooks = json.load(f)["hooks"]
+        for ev in ("SubagentStart", "SubagentStop"):
+            self.assertIn("notify-hook.py", hooks[ev][0]["hooks"][0]["command"])
+
+
 if __name__ == "__main__":
     unittest.main()
