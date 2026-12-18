@@ -327,8 +327,15 @@ def show():
     return "\n".join(f"{n.ljust(width)} = {get(n)}" for n, *_ in SETTINGS)
 
 
+VIBRATE_HINT = ("hint: turn vibration off once for the notification channel in Android settings\n"
+                "      (Settings > Apps > Termux:API > Notifications > Claude-tnotify), or the default buzz plays too.")
+
+
 def _msg(name, applies):
-    return f"{name} = {get(name)}" + ("   (applies after: tnotify restart)" if applies == "restart" else "")
+    msg = f"{name} = {get(name)}" + ("   (applies after: tnotify restart)" if applies == "restart" else "")
+    if name == "vibrate" and get(name) not in ("off", "", None):
+        msg += "\n" + VIBRATE_HINT
+    return msg
 
 
 def _pick_idle():

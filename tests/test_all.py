@@ -430,20 +430,80 @@ class PopupTests(ChooseTests):
             f.write(text)
         self.addCleanup(os.unlink, path)
 
-    def test_configured_vibration_and_sound_apply_to_all_notifications(self):
-        self.write_config("TNOTIFY_VIBRATE=300,100,300\nTNOTIFY_SOUND=on\n")
+    def vibrations(self, n=None):
+        """Durations passed to termux-vibrate, once the background player has finished."""
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            d = [c[c.index("-d") + 1] for c in self.runner.calls if os.path.basename(c[0]) == "termux-vibrate"]
+            if n is None or len(d) >= n:
+                return d
+            time.sleep(0.02)
+        self.fail(f"expected {n} termux-vibrate calls, got {self.runner.calls}")
+
+    def test_custom_vibration_uses_own_channel_and_plays_pattern(self):
+        self.write_config("TNOTIFY_VIBRATE=300,100,250,50,200\nTNOTIFY_SOUND=on\n")
+        slept = []
+        self.bridge.sleep = slept.append
+        self.cli("notify", "x")
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertEqual(argv[argv.index("--channel") + 1], "tnotify")
+        self.assertNotIn("--vibrate", argv)
+        self.assertIn("--sound", argv)
+        self.assertEqual(self.vibrations(3), ["300", "250", "200"])
+        self.assertEqual(len(slept), 4)  # waits for on, off, on, off between the calls
+        for got, want in zip(slept, [0.3, 0.1, 0.25, 0.05]):
+            self.assertAlmostEqual(got, want, delta=0.05)
+        for c in self.runner.calls:
+            if os.path.basename(c[0]) == "termux-vibrate":
+                self.assertNotIn("-f", c)  # a silent ringer stays silent
+        chan = [c for c in self.runner.calls if "tnotify" in c and "--channel" not in c]
+        self.assertEqual(len(chan), 1)
+        self.assertIn("Claude-tnotify", chan[0])
+
+    def test_channel_created_once_before_first_notification(self):
+        self.write_config("TNOTIFY_VIBRATE=100\n")
+        self.bridge.sleep = lambda s: None
+        self.cli("notify", "a")
+        self.cli("notify", "b")
+        self.wait_calls(2, "termux-notification")
+        creates = [c for c in self.runner.calls if "Claude-tnotify" in c]
+        self.assertEqual(len(creates), 1)
+        first_note = next(i for i, c in enumerate(self.runner.calls) if os.path.basename(c[0]) == "termux-notification")
+        self.assertLess(self.runner.calls.index(creates[0]), first_note)
+
+    def test_questions_use_custom_vibration_too(self):
+        self.write_config("TNOTIFY_VIBRATE=300,100,300\n")
+        self.bridge.sleep = lambda s: None
+        self.runner.on_notify = lambda a: press(a, "--button1-action")
+        self.choose([q("A?", ["1", "2"])])
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertEqual(argv[argv.index("--channel") + 1], "tnotify")
+        self.assertEqual(self.vibrations(2), ["300", "300"])
+
+    def test_falls_back_to_notification_vibrate_without_channel_support(self):
+        self.write_config("TNOTIFY_VIBRATE=300,100,300\n")
+        orig = self.runner.__call__
+
+        def failing(argv, timeout=None):
+            if "Claude-tnotify" in argv:
+                self.runner.calls.append(argv)
+                return 1, "", "no such command"
+            return orig(argv, timeout=timeout)
+        self.bridge.run = failing
         self.cli("notify", "x")
         argv = self.wait_calls(1, "termux-notification")[0]
         self.assertEqual(argv[argv.index("--vibrate") + 1], "300,100,300")
-        self.assertIn("--sound", argv)
-        self.runner.on_notify = lambda a: press(a, "--button1-action")
-        self.choose([q("A?", ["1", "2"])])
-        argv = self.wait_calls(2, "termux-notification")[1]
-        self.assertEqual(argv[argv.index("--vibrate") + 1], "300,100,300")
+        self.assertNotIn("--channel", argv)
+        time.sleep(0.2)
+        self.assertEqual(self.vibrations(), [])
 
     def test_vibration_off_by_default(self):
         self.cli("notify", "x")
-        self.assertNotIn("--vibrate", self.wait_calls(1, "termux-notification")[0])
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertNotIn("--vibrate", argv)
+        self.assertNotIn("--channel", argv)
+        time.sleep(0.2)
+        self.assertEqual([c for c in self.runner.calls if os.path.basename(c[0]) != "termux-notification"], [])
 
     def test_tapping_plain_notification_opens_full_text_popup(self):
         self.cli("notify", "short", "-t", "Build")

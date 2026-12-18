@@ -98,9 +98,10 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 | `tnotify start` / `stop` / `restart` / `status` | Control the bridge and, with `connection reverse-ssh`, the tunnel |
 
 Settings: `autostart` (on/off, edits your login shell's rc file), `connection` (local / lan / reverse-ssh), `server` (user@host),
-`port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`), `sound` (on/off), `popups` (on/off),
+`port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`: on, off, on, ... in ms; see below), `sound` (on/off), `popups` (on/off),
 `idle` (when "done" is sent: `turn` = every turn, or any combination of `agents`, `shells`; a checkbox list in the menu),
 `settle` (seconds Claude must stay quiet before "done" is sent, default `10`; `0` = at once).
+**Custom vibration:** Android 8+ ignores a notification's own vibration pattern, so with a pattern set the bridge posts notifications on its own channel `Claude-tnotify` and plays the pattern itself with `termux-vibrate` (a silent ringer stays silent). Turn vibration off for that channel once (Settings > Apps > Termux:API > Notifications > Claude-tnotify), otherwise the default buzz plays on top. Applies to "done" and question notifications. `vibrate off` changes nothing.
 Example for a reverse SSH tunnel: `tnotify config set connection reverse-ssh; tnotify config set server liu@192.168.178.2; tnotify restart`.
 
 Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--print-token]`, `bridge/tnotify-tunnel.sh user@server`,

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -165,16 +166,22 @@ def settle_seconds():
     return v if 0 <= v <= 600 else SETTLE_DEFAULT
 
 
+def parse_pattern(v):
+    """'200,100,200' -> [200, 100, 200] (on, off, on, ...); None if it is not a valid pattern."""
+    if not isinstance(v, str) or not v or not all(p.strip().isdigit() for p in v.split(",")):
+        return None
+    return [int(p) for p in v.split(",")][:MAX_PATTERN_STEPS]
+
+
+def configured_vibration():
+    """The custom vibration pattern from tnotify config (a list of ms), or None when it is off."""
+    vib = phone_config().get("TNOTIFY_VIBRATE", "off")
+    return parse_pattern(vib) if vib != "off" else None
+
+
 def notification_defaults():
-    """Phone settings (tnotify config) applied to every notification: vibration and sound."""
-    vals = phone_config()
-    extra = []
-    vib = vals.get("TNOTIFY_VIBRATE", "off")
-    if vib and vib != "off" and all(p.isdigit() for p in vib.split(",")):
-        extra += ["--vibrate", vib]
-    if vals.get("TNOTIFY_SOUND") == "on":
-        extra.append("--sound")
-    return extra
+    """Phone settings (tnotify config) applied to every notification: sound (vibration: see Bridge.post)."""
+    return ["--sound"] if phone_config().get("TNOTIFY_SOUND") == "on" else []
 
 
 def unquote_reply(body):
@@ -182,6 +189,15 @@ def unquote_reply(body):
     if len(body) >= 2 and body[0] == '"' and body[-1] == '"':
         return body[1:-1].replace('\\"', '"')
     return body
+
+
+# Android 8+ ignores a notification's own vibration pattern in favour of its channel's, and Termux:API
+# posts everything on one channel that cannot be changed. A custom pattern is therefore played by the
+# bridge with termux-vibrate, and the notification goes to a channel of its own that the user mutes once.
+CHANNEL_ID = "tnotify"
+CHANNEL_NAME = "Claude-tnotify"  # termux-notification-channel does not quote the name: no spaces
+MAX_PATTERN_STEPS = 20
+MAX_VIBRATION_MS = 5000
 
 
 class Pending:
@@ -208,17 +224,79 @@ class Bridge:
         self.notes = collections.OrderedDict()  # rid -> {nonce, title, text}
         self.lock = threading.Lock()
         self.run = run or self._run
+        self.sleep = time.sleep  # injectable for tests
+        self.channel_ok = None  # None: not tried yet
+        self.channel_lock = threading.Lock()
+        self.vibrate_lock = threading.Lock()
 
     @staticmethod
     def _run(argv, timeout=None):
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         return p.returncode, p.stdout, p.stderr
 
-    def fire(self, argv, timeout=60):
+    def ensure_channel(self):
+        """Create the notification channel once (re-creating an existing one changes nothing)."""
+        with self.channel_lock:
+            if self.channel_ok is None:
+                self.channel_ok = self._create_channel()
+            return self.channel_ok
+
+    def _create_channel(self):
+        attempts = []
+        api = os.path.join(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"), "libexec", "termux-api")
+        if os.path.exists(api):  # the script cannot set the importance; high shows heads-up popups
+            attempts.append([api, "NotificationChannel", "--es", "id", CHANNEL_ID,
+                             "--es", "name", CHANNEL_NAME, "--es", "priority", "high"])
+        attempts.append([which("termux-notification-channel"), CHANNEL_ID, CHANNEL_NAME])
+        for argv in attempts:
+            try:
+                rc, out, _ = self.run(argv, timeout=30)
+            except Exception:
+                continue
+            # Termux:API reports failures on stdout with exit code 0
+            if rc == 0 and (not out.strip() or "Created channel" in out):
+                return True
+        print("[tnotify] cannot create notification channel; custom vibration uses the default channel",
+              file=sys.stderr)
+        return False
+
+    def post(self, argv, pattern=None, timeout=60):
+        """Run termux-notification; a custom vibration pattern (list of ms) goes via the own channel
+        and is played with termux-vibrate, falling back to --vibrate if there is no channel."""
+        if pattern and self.ensure_channel():
+            argv = argv + ["--channel", CHANNEL_ID]
+        elif pattern:
+            argv = argv + ["--vibrate", ",".join(map(str, pattern))]
+            pattern = None
+        result = self.run(argv, timeout=timeout)
+        if pattern and result[0] == 0:
+            threading.Thread(target=self.play, args=(pattern,), daemon=True).start()
+        return result
+
+    def play(self, pattern):
+        """Vibrate on,off,on,... (ms). termux-vibrate returns at once, so wait out each step."""
+        with self.vibrate_lock:
+            for i, ms in enumerate(pattern):
+                ms = min(ms, MAX_VIBRATION_MS)
+                if i % 2:
+                    self.sleep(ms / 1000)
+                    continue
+                if ms <= 0:
+                    continue
+                start = time.monotonic()
+                try:
+                    self.run([which("termux-vibrate"), "-d", str(ms)], timeout=10)
+                except Exception as e:
+                    print(f"[tnotify] termux-vibrate error: {e}", file=sys.stderr)
+                    return
+                if i + 1 < len(pattern):
+                    self.sleep(max(0.0, ms / 1000 - (time.monotonic() - start)))
+
+    def fire(self, argv, timeout=60, pattern=None):
         """Run a slow Termux:API call in the background (calls can take ~10 s) and answer at once."""
         def go():
             try:
-                rc, _, err = self.run(argv, timeout=timeout)
+                rc, _, err = (self.post(argv, pattern, timeout) if pattern else self.run(argv, timeout=timeout))
                 if rc != 0:
                     print(f"[tnotify] {os.path.basename(argv[0])} failed: {(err or '').strip()}", file=sys.stderr)
             except Exception as e:
@@ -261,10 +339,11 @@ class Bridge:
             argv += ["--sound"]
         if d.get("vibrate"):
             v = d["vibrate"]
-            argv += ["--vibrate", s(v, 100) if isinstance(v, str) else "200,100,200"]
-        elif "--vibrate" in defaults:
-            argv += defaults[defaults.index("--vibrate"):defaults.index("--vibrate") + 2]
-        return self.fire(argv)
+            pattern = parse_pattern(s(v, 100)) if isinstance(v, str) else None
+            pattern = pattern or [200, 100, 200]
+        else:
+            pattern = configured_vibration()
+        return self.fire(argv, pattern=pattern)
 
     def _cb(self, rid, nonce, status, reply=False, index=None):
         """Shell action for a notification button, run by Termux:API with sh -c.
@@ -315,7 +394,7 @@ class Bridge:
         try:
             if not popup:
                 argv = notification(rid, p, nid) + ["--action", self._open_cb(rid, p.nonce)] + notification_defaults()
-                rc, _, err = self.run(argv, timeout=60)
+                rc, _, err = self.post(argv, configured_vibration(), timeout=60)
                 if rc != 0:
                     return "error", {"error": (err or "").strip() or f"exit {rc}"}, p
             if not p.event.wait(timeout if timeout > 0 else None):

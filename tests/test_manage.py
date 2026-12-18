@@ -68,6 +68,11 @@ class ConfigTests(ManageBase):
         self.assertIn("TNOTIFY_TOKEN=keep-me", self.config_text())
         self.assertIn("TNOTIFY_VIBRATE=300,100,300", self.config_text())
 
+    def test_custom_vibration_prints_channel_hint(self):
+        out = self.tn("config", "set", "vibrate", "300,100,300").stdout
+        self.assertIn("Claude-tnotify", out)
+        self.assertNotIn("Claude-tnotify", self.tn("config", "set", "vibrate", "off").stdout)
+
     def test_invalid_values_rejected(self):
         for key, value in (("connection", "carrier-pigeon"), ("vibrate", "buzz"), ("port", "99999"),
                            ("sound", "loud"), ("server", "no spaces allowed"), ("nonsense", "x")):

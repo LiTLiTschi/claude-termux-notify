@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Fix: a custom `vibrate` pattern now takes effect. Android 8+ ignores `--vibrate` on Termux:API's fixed notification channel, so the bridge posts on its own channel `Claude-tnotify` (created on first use) and plays the pattern with `termux-vibrate`. Mute that channel's own vibration once in Android settings (Termux:API > Notifications > Claude-tnotify); `tnotify config set vibrate` reminds you. Without channel support it falls back to `--vibrate`. `vibrate off` is unchanged.
+
 ## 0.2.0 (2026-12-17)
 - **`settle` setting** (`tnotify config`, default 10 s): "Claude done" is sent only after Claude has stayed quiet that long, so a turn that is followed right away by another (background task results, queued messages) no longer notifies. The Stop hook defers to a detached checker and returns at once.
 - **`idle` setting** (`tnotify config`, multi-select): hold "Claude done" while background **agents** and/or background **shells** still run. Agents are tracked with `SubagentStart`/`SubagentStop`; shells are detected among Claude's child processes. The phone sends the setting to the hooks through `GET /mode`.
