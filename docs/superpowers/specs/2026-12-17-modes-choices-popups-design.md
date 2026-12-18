@@ -77,3 +77,11 @@ Units: reply unquoting; mode store; notification plan (buttons/content); `/choos
   and that turn's Stop notifies. `Notification` ("needs input") is never held.
 - Shells: direct children of the Claude process (found by walking up the hook's parents, or `TNOTIFY_CLAUDE_PID`)
   whose command line contains `/shell-snapshots/`, excluding the hook's own ancestors.
+
+## Settle (added 2026-12-18)
+- Problem: Stop fires at the end of every turn, also when Claude starts the next turn right away, so "done" arrived while Claude was still working.
+- Phone setting `settle` (seconds, default 10, `0` = old behaviour), stored as `TNOTIFY_SETTLE`; `GET /mode` returns it. Env `TNOTIFY_SETTLE` overrides.
+- On `Stop` (not `stop_hook_active`) the hook writes `~/.cache/tnotify/pending/<session>.json` = `{token, event, offset}` (offset = transcript size)
+  and spawns itself detached (`--settle <file> <token> <seconds>`, new session, stdio closed, `TNOTIFY_CLAUDE_PID` passed on), then exits.
+- The checker sleeps, then drops the notification if the token changed (a later Stop replaced it, or `UserPromptSubmit` deleted it),
+  if the transcript has a `user`/`assistant` entry past the offset, if the mode is silent, or if an `idle` condition is busy. Otherwise it notifies.

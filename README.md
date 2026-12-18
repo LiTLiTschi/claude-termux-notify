@@ -99,7 +99,8 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 
 Settings: `autostart` (on/off, edits your login shell's rc file), `connection` (local / lan / reverse-ssh), `server` (user@host),
 `port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`), `sound` (on/off), `popups` (on/off),
-`idle` (when "done" is sent: `turn` = every turn, or any combination of `agents`, `shells`; a checkbox list in the menu).
+`idle` (when "done" is sent: `turn` = every turn, or any combination of `agents`, `shells`; a checkbox list in the menu),
+`settle` (seconds Claude must stay quiet before "done" is sent, default `10`; `0` = at once).
 Example for a reverse SSH tunnel: `tnotify config set connection reverse-ssh; tnotify config set server liu@192.168.178.2; tnotify restart`.
 
 Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--print-token]`, `bridge/tnotify-tunnel.sh user@server`,
@@ -110,8 +111,8 @@ Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--p
 | Event | Behaviour (all are skipped in silent mode) |
 |---|---|
 | `PermissionRequest` for `AskUserQuestion` | Asks on the phone and fills in Claude's answers; otherwise the terminal dialog shows |
-| `UserPromptSubmit` | Tells Claude the current mode and the `tnotify` commands |
-| `Stop` | ✅ Claude done · *project*, plus the first line of the reply. Held back while background work selected by `idle` still runs |
+| `UserPromptSubmit` | Tells Claude the current mode and the `tnotify` commands; cancels a pending "done" |
+| `Stop` | ✅ Claude done · *project*, plus the first line of the reply. Sent only after Claude stayed quiet for `settle` seconds, and held back while background work selected by `idle` still runs |
 | `SubagentStart` / `SubagentStop` | Local bookkeeping of running agents per session (for `idle agents`); never notifies |
 | `Notification` (except idle) | ⏳ Claude needs input · *project* |
 
@@ -119,6 +120,12 @@ Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--p
 background agent of that session is running; with `shells`, until no background shell started by Claude's Bash tool
 is running (found by scanning Claude's child processes for shell snapshots, a heuristic that needs `/proc`).
 When the background work ends, Claude gets a new turn, and that turn's Stop sends the notification. "Needs input" is never held back.
+
+**Settle** (`tnotify config set settle 10`): a turn that ends is not idle if Claude starts the next one right away
+(a background task reports back, a queued message, a Stop hook continues). So `Stop` only saves a pending "done"
+and returns at once; a detached checker sends it after `settle` seconds unless, meanwhile, the transcript got a new
+user/assistant entry, you submitted a prompt, a later `Stop` replaced it, or the phone went silent. Pending state
+lives in `~/.cache/tnotify/pending/` (`TNOTIFY_STATE_DIR`); the `TNOTIFY_SETTLE` environment variable overrides the phone setting.
 
 Set `TNOTIFY_HOOKS=0` to disable the hooks, and `TNOTIFY_QUESTION_TIMEOUT` (seconds) to change how long a question waits.
 

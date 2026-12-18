@@ -219,5 +219,18 @@ class IdleSettingTests(ManageBase):
         self.fail(p.stdout)
 
 
+class SettleSettingTests(ManageBase):
+    def test_default_and_set(self):
+        self.assertEqual(self.tn("config", "get", "settle").stdout.strip(), "10")
+        self.assertEqual(self.tn("config", "set", "settle", "3").returncode, 0)
+        self.assertIn("TNOTIFY_SETTLE=3", self.config_text())
+        self.assertEqual(self.tn("config", "set", "settle", "0").returncode, 0)
+
+    def test_invalid_rejected(self):
+        for v in ("-1", "abc", "", "1000"):
+            with self.subTest(v=v):
+                self.assertNotEqual(self.tn("config", "set", "settle", v).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

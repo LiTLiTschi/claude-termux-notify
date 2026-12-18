@@ -60,6 +60,8 @@ def _idle_norm(v):
 
 SETTINGS.append(("idle", "turn", _idle_ok,
                  "when 'done' is sent: turn (every turn) or any of agents,shells", "now"))
+SETTINGS.append(("settle", "10", lambda v: bool(re.match(r"^\d{1,3}$", v)) and int(v) <= 600,
+                 "seconds Claude must stay quiet before 'done' is sent (0 = at once)", "now"))
 NORMALISE = {"idle": _idle_norm}
 BY_NAME = {s[0]: s for s in SETTINGS}
 

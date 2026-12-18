@@ -9,8 +9,10 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -185,6 +187,104 @@ def busy(ev, conditions):
     return ""
 
 
+# ---- settle: "done" waits until Claude has stayed quiet for a while ------------------------------
+def _pending_file(session):
+    return os.path.join(state_dir(), "pending", re.sub(r"[^A-Za-z0-9_.-]", "_", session or "none") + ".json")
+
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def cancel_pending(session, token=None):
+    """Drop the session's pending "done" (only if it is still `token`, when given)."""
+    path = _pending_file(session)
+    if token is not None and (_read_json(path) or {}).get("token") != token:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def turn_started(transcript_path, offset):
+    """True if the transcript got a user or assistant entry after `offset` (Claude is working again)."""
+    if not transcript_path or offset is None:
+        return False
+    try:
+        with open(transcript_path, "rb") as f:
+            f.seek(offset)
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("type") in ("user", "assistant"):
+            return True
+    return False
+
+
+def defer_done(ev, seconds):
+    """Save this Stop as the session's pending "done" and check back in the background, so Claude never waits."""
+    path = _pending_file(ev.get("session_id"))
+    token = uuid.uuid4().hex
+    _write_json(path, {"token": token, "event": ev, "offset": _size(ev.get("transcript_path") or "")})
+    env = dict(os.environ)
+    pid = claude_pid()
+    if pid:
+        env["TNOTIFY_CLAUDE_PID"] = str(pid)  # the detached checker no longer has Claude as an ancestor
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--settle", path, token, str(seconds)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True, env=env)
+
+
+def settle_main(path, token, seconds):
+    """Background checker: after `seconds`, send "done" unless Claude started another turn meanwhile."""
+    time.sleep(float(seconds))
+    pending = _read_json(path) or {}
+    if pending.get("token") != token:
+        return  # cancelled by UserPromptSubmit or replaced by a later Stop
+    ev = pending.get("event") or {}
+    session = ev.get("session_id")
+    if turn_started(ev.get("transcript_path"), pending.get("offset")):
+        return cancel_pending(session, token)
+    client = load_client()
+    state = client.call("/mode", timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))
+    cancel_pending(session, token)
+    if state.get("mode") == "silent" or busy(ev, state.get("idle") or []):
+        return
+    send(client, ev)
+
+
+def settle_time(state):
+    try:
+        return max(0.0, float(os.environ.get("TNOTIFY_SETTLE", state.get("settle") or 0)))
+    except ValueError:
+        return 0.0
+
+
 CONTEXT = """[claude-termux-notify] Phone mode: {mode}. {where}
 AskUserQuestion is answered on the phone automatically. For other cases use {cli}:
 - notify "text"                                   status only, no answer needed
@@ -233,11 +333,20 @@ def main():
     if name == "PermissionRequest":
         return answer_questions(client, ev)
     if name == "UserPromptSubmit":
+        cancel_pending(ev.get("session_id"))
         cli = f'python3 "{os.path.join(HERE, "..", "bin", "tnotify")}"'
         return emit("UserPromptSubmit", additionalContext=CONTEXT.format(
             mode=mode, where=WHERE.get(mode, ""), cli=os.path.normpath(cli)))
-    if name == "Stop" and busy(ev, state.get("idle") or []):
-        return  # Claude gets a new turn when the background work ends; that Stop notifies
+    if name == "Stop" and not ev.get("stop_hook_active"):
+        seconds = settle_time(state)
+        if seconds > 0:
+            return defer_done(ev, seconds)
+        if busy(ev, state.get("idle") or []):
+            return  # Claude gets a new turn when the background work ends; that Stop notifies
+    send(client, ev)
+
+
+def send(client, ev):
     msg = build(ev)
     if not msg:
         return
@@ -249,7 +358,10 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if len(sys.argv) == 5 and sys.argv[1] == "--settle":
+            settle_main(*sys.argv[2:])
+        else:
+            main()
     except Exception as e:  # never disturb Claude
         if os.environ.get("TNOTIFY_DEBUG"):
             print(f"tnotify hook: {e}", file=sys.stderr)

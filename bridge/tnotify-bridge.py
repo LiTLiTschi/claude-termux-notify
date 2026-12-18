@@ -153,6 +153,18 @@ def idle_conditions():
     return [c for c in IDLE_CONDITIONS if c in parts]
 
 
+SETTLE_DEFAULT = 10.0
+
+
+def settle_seconds():
+    """How long 'Claude done' waits for Claude to stay quiet before it is sent (0: at once)."""
+    try:
+        v = float(phone_config().get("TNOTIFY_SETTLE", SETTLE_DEFAULT))
+    except ValueError:
+        return SETTLE_DEFAULT
+    return v if 0 <= v <= 600 else SETTLE_DEFAULT
+
+
 def notification_defaults():
     """Phone settings (tnotify config) applied to every notification: vibration and sound."""
     vals = phone_config()
@@ -519,7 +531,8 @@ def make_handler(bridge):
                     self._send(200, {"ok": True, "version": VERSION})
             elif path == "/mode":
                 if self._authed():
-                    self._send(200, {"ok": True, "mode": read_mode(), "idle": idle_conditions()})
+                    self._send(200, {"ok": True, "mode": read_mode(), "idle": idle_conditions(),
+                                     "settle": settle_seconds()})
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 

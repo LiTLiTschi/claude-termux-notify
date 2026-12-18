@@ -16,6 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["TNOTIFY_CONFIG_DIR"] = tempfile.mkdtemp()
+os.environ["TNOTIFY_SETTLE"] = "0"  # hooks notify at once unless a test sets a settle time
 
 
 def load(name, rel):
@@ -806,6 +807,110 @@ class IdleTests(Base):
             hooks = json.load(f)["hooks"]
         for ev in ("SubagentStart", "SubagentStop"):
             self.assertIn("notify-hook.py", hooks[ev][0]["hooks"][0]["command"])
+
+
+class SettleTests(Base):
+    """settle: "done" waits a few seconds and is dropped if Claude starts another turn meanwhile."""
+    SETTLE = "0.6"
+
+    def setUp(self):
+        super().setUp()
+        self.state = tempfile.mkdtemp()
+        self.cfgfile = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "config")
+        self.addCleanup(lambda: os.path.exists(self.cfgfile) and os.unlink(self.cfgfile))
+
+    notified = IdleTests.notified
+
+    def run_hook(self, ev, **env):
+        env.setdefault("TNOTIFY_SETTLE", self.SETTLE)
+        env.setdefault("TNOTIFY_STATE_DIR", self.state)
+        env.setdefault("TNOTIFY_CLAUDE_PID", str(os.getpid()))
+        return subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")],
+                              input=json.dumps(ev), text=True, capture_output=True,
+                              env=dict(os.environ, **env), timeout=20)
+
+    def transcript(self, *entries, session="s1"):
+        path = os.path.join(self.state, session + ".jsonl")
+        with open(path, "a") as f:
+            for e in entries:
+                f.write(json.dumps(e) + "\n")
+        return path
+
+    def stop(self, text="done", session="s1"):
+        path = self.transcript({"type": "assistant", "message": {"role": "assistant", "content": text}},
+                               session=session)
+        return self.run_hook({"hook_event_name": "Stop", "session_id": session, "cwd": "/p",
+                              "transcript_path": path, "last_assistant_message": text})
+
+    def wait_settle(self):
+        time.sleep(float(self.SETTLE) + 0.8)
+
+    def contents(self):
+        out = []
+        for c in self.runner.calls:
+            if os.path.basename(c[0]) == "termux-notification":
+                out.append(c[c.index("-c") + 1])
+        return out
+
+    def test_hook_returns_without_waiting(self):
+        t = time.time()
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertLess(time.time() - t, float(self.SETTLE))
+        self.assertEqual(self.notified(), 0)
+
+    def test_quiet_session_notifies_after_settle(self):
+        self.stop()
+        self.wait_settle()
+        self.assertEqual(self.notified(), 1)
+
+    def test_new_turn_in_transcript_cancels(self):
+        self.stop()
+        self.transcript({"type": "system", "subtype": "stop_hook_summary"})
+        self.transcript({"type": "user", "message": {"role": "user", "content": "<task-notification>"}})
+        self.wait_settle()
+        self.assertEqual(self.notified(), 0)
+
+    def test_system_entries_do_not_cancel(self):
+        self.stop()
+        self.transcript({"type": "system", "subtype": "stop_hook_summary"})
+        self.wait_settle()
+        self.assertEqual(self.notified(), 1)
+
+    def test_user_prompt_cancels(self):
+        self.stop()
+        self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/p", "prompt": "go on"})
+        self.wait_settle()
+        self.assertEqual(self.notified(), 0)
+
+    def test_later_stop_replaces_earlier(self):
+        self.stop("first")
+        self.stop("second")
+        self.wait_settle()
+        self.assertEqual(self.contents(), ["second"])
+
+    def test_sessions_are_independent(self):
+        self.stop(session="a")
+        self.stop(session="b")
+        self.wait_settle()
+        self.assertEqual(self.notified(), 2)
+
+    def test_silent_during_settle_drops_done(self):
+        self.stop()
+        self.cli("mode", "silent")
+        self.wait_settle()
+        self.assertEqual(self.notified(), 0)
+
+    def test_needs_input_is_not_delayed(self):
+        self.run_hook({"hook_event_name": "Notification", "session_id": "s1", "message": "perm",
+                       "notification_type": "permission_prompt", "cwd": "/p"})
+        self.assertEqual(self.notified(), 1)
+
+    def test_settle_from_phone_config(self):
+        with open(self.cfgfile, "w") as f:
+            f.write("TNOTIFY_SETTLE=7\n")
+        self.assertEqual(client.call("/mode")["settle"], 7.0)
+        os.unlink(self.cfgfile)
+        self.assertEqual(client.call("/mode")["settle"], 10.0)
 
 
 if __name__ == "__main__":
