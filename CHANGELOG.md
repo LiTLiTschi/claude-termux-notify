@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Fix: "Claude done" no longer stays held back after you interrupt a background agent. Claude Code sends no `SubagentStop` for an agent stopped with Esc, so with `idle` set to `agents` the session counted as busy until the 6 h expiry. An agent now stops counting when its own transcript ends with an interruption, or when the Claude process that started it has exited (quit, crash, `--resume`).
+
 ## 0.3.0 (2026-12-18)
 - **Notifications go away when they are stale:** a question answered in the terminal is cancelled on the phone (new `POST /cancel {session}`, sent by a `PostToolUse` hook for `AskUserQuestion`; the bridge also cancels when the waiting client disconnects). "Done" / "needs input" are removed once Claude is busy again (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`; shell-guarded so nothing runs while no notification is shown).
 - **`settle` setting** (`tnotify config`, default 10 s): "Claude done" is sent only after Claude has stayed quiet that long, so a turn that is followed right away by another (background task results, queued messages) no longer notifies. The Stop hook defers to a detached checker and returns at once.

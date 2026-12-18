@@ -1176,7 +1176,49 @@ class IdleTests(Base):
         with open(path) as f:
             data = json.load(f)
         with open(path, "w") as f:
-            json.dump({k: v - 7 * 3600 for k, v in data.items()}, f)
+            json.dump({k: dict(v, t=v["t"] - 7 * 3600) for k, v in data.items()}, f)
+        self.stop()
+        self.assertEqual(self.notified(), 1)
+
+    def test_old_agent_file_format_still_counts(self):
+        self.set_idle("agents")
+        os.makedirs(os.path.join(self.state, "agents"))
+        with open(os.path.join(self.state, "agents", "s1.json"), "w") as f:
+            json.dump({"a1": time.time()}, f)
+        self.stop()
+        self.assertEqual(self.notified(), 0)
+
+    def test_interrupted_agent_does_not_hold_done(self):
+        # Esc on a running subagent: Claude Code writes the interruption into its transcript
+        # but never sends SubagentStop
+        self.set_idle("agents")
+        self.agent("SubagentStart")
+        tdir = tempfile.mkdtemp()
+        transcript = os.path.join(tdir, "s1.jsonl")
+        open(transcript, "w").close()
+        sub = os.path.join(tdir, "s1", "subagents")
+        os.makedirs(sub)
+        entry = lambda kind, text: json.dumps({"type": kind, "agentId": "a1", "message": {
+            "role": kind, "content": [{"type": "text", "text": text}]}}) + "\n"
+        with open(os.path.join(sub, "agent-a1.jsonl"), "w") as f:
+            f.write(entry("assistant", "working"))
+        stop = lambda: self.run_hook({"hook_event_name": "Stop", "session_id": "s1", "cwd": "/p",
+                                      "transcript_path": transcript, "last_assistant_message": "done"})
+        stop()
+        self.assertEqual(self.notified(), 0)
+        with open(os.path.join(sub, "agent-a1.jsonl"), "a") as f:
+            f.write(entry("user", "[Request interrupted by user for tool use]"))
+        stop()
+        self.assertEqual(self.notified(), 1)
+
+    def test_agents_of_an_exited_claude_do_not_hold_done(self):
+        # e.g. Claude was quit or crashed and the session resumed: its agents are gone
+        self.set_idle("agents")
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        p = self.run_hook({"hook_event_name": "SubagentStart", "session_id": "s1", "agent_id": "a1", "cwd": "/p"},
+                          TNOTIFY_CLAUDE_PID=str(dead.pid))
+        self.assertEqual(p.returncode, 0)
         self.stop()
         self.assertEqual(self.notified(), 1)
 
