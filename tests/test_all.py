@@ -89,6 +89,7 @@ class Base(unittest.TestCase):
         os.environ["TNOTIFY_URL"] = self.url
         os.environ["TNOTIFY_TOKEN"] = TOKEN
         os.environ.pop("TNOTIFY_HOOKS", None)
+        os.environ["TNOTIFY_STATE_DIR"] = tempfile.mkdtemp()  # hook state (pending/shown/agents) per test
 
     def make_presenter(self):
         return None
@@ -327,7 +328,7 @@ class ChooseTests(Base):
     def test_cli_choose_with_html_mockups(self):
         seen = {}
         orig = self.bridge.choose
-        def spy(d):
+        def spy(d, alive=None):
             seen.update(d)
             return 200, {"ok": True, "status": "answered", "answers": {"Layout?": "Tabs"}}
         self.bridge.choose = spy
@@ -706,6 +707,121 @@ class DebugTests(NoteModeTests):
         pass
 
 
+class CancelTests(ChooseTests):
+    """A question answered elsewhere (in the terminal) is cancelled: notification removed, popup closed."""
+
+    def make_presenter(self):
+        return FakePresenter()
+
+    def choose_async(self, session="s1", timeout=10):
+        out = {}
+
+        def go():
+            req = urllib.request.Request(self.url + "/choose", method="POST", headers={"Authorization": "Bearer " + TOKEN},
+                                         data=json.dumps({"questions": [q("A?", ["1", "2"])], "timeout": timeout,
+                                                          "session": session}).encode())
+            with urllib.request.urlopen(req, timeout=timeout + 10) as r:
+                out.update(json.loads(r.read()))
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        self.wait_calls(1, "termux-notification")
+        return t, out
+
+    def test_cancel_by_session(self):
+        t, out = self.choose_async()
+        self.assertEqual(self.raw("/cancel", json.dumps({"session": "s1"}).encode()), 200)
+        t.join(5)
+        self.assertEqual(out["status"], "cancelled")
+        self.wait_calls(1, "termux-notification-remove")
+        self.assertEqual(len(self.presenter.closed), 1)
+
+    def test_cancel_other_session_keeps_question(self):
+        t, out = self.choose_async(timeout=1)
+        self.raw("/cancel", json.dumps({"session": "other"}).encode())
+        t.join(5)
+        self.assertEqual(out["status"], "timeout")
+
+    def test_client_disconnect_cancels(self):
+        import socket
+        body = json.dumps({"questions": [q("A?", ["1", "2"])], "timeout": 30}).encode()
+        sock = socket.create_connection(self.httpd.server_address)
+        sock.sendall(b"POST /choose HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + TOKEN.encode() +
+                     b"\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        self.wait_calls(1, "termux-notification")
+        sock.close()
+        self.wait_calls(1, "termux-notification-remove")
+
+
+class DismissHookTests(Base):
+    """Phone notifications go away when Claude is busy again or the question was answered in the terminal."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = tempfile.mkdtemp()
+
+    def run_hook(self, ev, **env):
+        env.setdefault("TNOTIFY_STATE_DIR", self.state)
+        ev = {"session_id": "s1", "cwd": "/p", **ev}
+        return subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")],
+                              input=json.dumps(ev), text=True, capture_output=True,
+                              env=dict(os.environ, **env), timeout=40)
+
+    def removed(self):
+        time.sleep(0.3)
+        return [c[1:] for c in self.runner.calls if os.path.basename(c[0]) == "termux-notification-remove"]
+
+    def done(self):
+        self.run_hook({"hook_event_name": "Stop", "last_assistant_message": "done"})
+        self.wait_calls(1, "termux-notification")
+
+    def test_tool_use_removes_done_once(self):
+        self.done()
+        self.run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {}})
+        self.run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {}})
+        self.assertEqual(self.removed(), [["claude-p"]])
+
+    def test_prompt_removes_done(self):
+        self.done()
+        self.run_hook({"hook_event_name": "UserPromptSubmit", "prompt": "next"})
+        self.assertEqual(self.removed(), [["claude-p"]])
+
+    def test_needs_input_removed_after_tool_ran(self):
+        self.run_hook({"hook_event_name": "Notification", "message": "Claude needs permission",
+                       "notification_type": "permission_prompt"})
+        self.wait_calls(1, "termux-notification")
+        self.run_hook({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {}, "tool_response": {}})
+        self.assertEqual(self.removed(), [["claude-p"]])
+
+    def test_other_session_activity_keeps_it(self):
+        self.done()
+        self.run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s2"})
+        self.assertEqual(self.removed(), [])
+
+    def test_nothing_shown_no_bridge_call(self):
+        self.run_hook({"hook_event_name": "PreToolUse", "tool_name": "Bash"})
+        self.assertEqual(self.runner.calls, [])
+
+    def test_question_answered_in_terminal_cancels_phone_question(self):
+        out = {}
+        ev = {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
+              "tool_input": {"questions": [q("A?", ["1", "2"])]}}
+        t = threading.Thread(target=lambda: out.update(p=self.run_hook(ev)), daemon=True)
+        t.start()
+        self.wait_calls(1, "termux-notification")
+        self.run_hook({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion",
+                       "tool_input": {"questions": [q("A?", ["1", "2"])], "answers": {"A?": "1"}}})
+        t.join(10)
+        self.assertEqual((out["p"].returncode, out["p"].stdout), (0, ""))
+        self.wait_calls(1, "termux-notification-remove")
+
+    def test_hooks_json_registers_tool_events(self):
+        with open(os.path.join(ROOT, "hooks", "hooks.json")) as f:
+            hooks = json.load(f)["hooks"]
+        for ev in ("PreToolUse", "PostToolUse"):
+            self.assertTrue(any("notify-hook.py" in h["command"] for e in hooks[ev] for h in e["hooks"]), ev)
+        self.assertIn("AskUserQuestion", [e.get("matcher") for e in hooks["PostToolUse"]])
+
+
 class GuiStartupTests(unittest.TestCase):
     def test_make_presenter_uses_termuxgui_when_importable(self):
         sys.path.insert(0, os.path.join(ROOT, "tests"))
@@ -866,7 +982,10 @@ class HookTests(Base):
     def test_hooks_json_registration(self):
         with open(os.path.join(ROOT, "hooks", "hooks.json")) as f:
             hooks = json.load(f)["hooks"]
-        self.assertNotIn("PreToolUse", hooks)
+        # questions go through PermissionRequest; tool hooks only dismiss, and only run when something is showing
+        for e in hooks["PreToolUse"]:
+            self.assertIsNone(e.get("matcher"))
+            self.assertIn("/shown/", e["hooks"][0]["command"])
         perm = hooks["PermissionRequest"][0]
         self.assertEqual(perm["matcher"], "AskUserQuestion")
         self.assertGreaterEqual(perm["hooks"][0]["timeout"], 660)

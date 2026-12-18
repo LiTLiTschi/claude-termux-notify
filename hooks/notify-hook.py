@@ -306,11 +306,37 @@ def answer_questions(client, ev):
     tool_input = ev.get("tool_input") or {}
     timeout = float(os.environ.get("TNOTIFY_QUESTION_TIMEOUT", "600"))
     res = client.call("/choose", {"questions": tool_input.get("questions"), "project": project_name(ev),
-                                  "timeout": timeout}, timeout=timeout + 40)
+                                  "timeout": timeout, "session": ev.get("session_id") or ""}, timeout=timeout + 40)
     if res.get("status") != "answered" or not res.get("answers"):
         return  # terminal / timeout / dismissed: Claude Code shows its own dialog
     emit("PermissionRequest", decision={"behavior": "allow",
                                         "updatedInput": {**tool_input, "answers": res["answers"]}})
+
+
+# ---- dismiss: take a "done" / "needs input" notification away once Claude is busy again ---------
+def _shown_file(session):
+    return os.path.join(state_dir(), "shown", re.sub(r"[^A-Za-z0-9_.-]", "_", session or "none"))
+
+
+def mark_shown(ev, nid):
+    path = _shown_file(ev.get("session_id"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(nid)
+
+
+def dismiss(ev, client=None):
+    """Remove this session's notification if one is showing; no bridge call otherwise."""
+    path = _shown_file(ev.get("session_id"))
+    try:
+        with open(path) as f:
+            nid = f.read().strip()
+        os.unlink(path)
+    except OSError:
+        return
+    if nid:
+        (client or load_client()).call("/remove", {"id": nid},
+                                       timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))
 
 
 def main():
@@ -324,6 +350,15 @@ def main():
     if name in ("SubagentStart", "SubagentStop"):
         return track_agent(ev)  # local bookkeeping only, in every mode
     if name == "PermissionRequest" and ev.get("tool_name") != "AskUserQuestion":
+        return
+    if name in ("PreToolUse", "PostToolUse", "UserPromptSubmit"):
+        cancel_pending(ev.get("session_id"))  # Claude is busy: no pending "done" either
+        dismiss(ev)
+    if name == "PostToolUse" and ev.get("tool_name") == "AskUserQuestion":
+        # answered (in the terminal, or on the phone): drop the phone question if it is still open
+        return load_client().call("/cancel", {"session": ev.get("session_id") or ""},
+                                  timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))
+    if name in ("PreToolUse", "PostToolUse"):
         return
     client = load_client()
     state = client.call("/mode", timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))
@@ -351,6 +386,7 @@ def send(client, ev):
     if not msg:
         return
     nid = "claude-" + re.sub(r"[^A-Za-z0-9_.-]", "_", project_name(ev))[:60]
+    mark_shown(ev, nid)
     client.call("/notify", {"title": msg[0], "content": msg[1], "detail": msg[2] if len(msg) > 2 else "",
                             "id": nid, "priority": "high"},
                 timeout=float(os.environ.get("TNOTIFY_HOOK_TIMEOUT", "3")))

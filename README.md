@@ -124,7 +124,9 @@ Lower-level scripts: `bridge/tnotify-bridge.py [--host] [--port] [--no-gui] [--p
 | Event | Behaviour (all are skipped in silent mode) |
 |---|---|
 | `PermissionRequest` for `AskUserQuestion` | Asks on the phone and fills in Claude's answers; otherwise the terminal dialog shows |
-| `UserPromptSubmit` | Tells Claude the current mode and the `tnotify` commands; cancels a pending "done" |
+| `UserPromptSubmit` | Tells Claude the current mode and the `tnotify` commands; cancels a pending "done" and removes a shown one |
+| `PreToolUse` / `PostToolUse` | Claude is busy again: removes this session's "done" / "needs input" notification. Guarded in the shell, so Python only starts while one is showing |
+| `PostToolUse` for `AskUserQuestion` | The question was answered (e.g. in the terminal): the phone question is cancelled, its notification removed and its popup closed |
 | `Stop` | ✅ Claude done · *project*, plus the first line of the reply. Sent only after Claude stayed quiet for `settle` seconds, and held back while background work selected by `idle` still runs |
 | `SubagentStart` / `SubagentStop` | Local bookkeeping of running agents per session (for `idle agents`); never notifies |
 | `Notification` (except idle) | ⏳ Claude needs input · *project* |
@@ -140,13 +142,18 @@ and returns at once; a detached checker sends it after `settle` seconds unless, 
 user/assistant entry, you submitted a prompt, a later `Stop` replaced it, or the phone went silent. Pending state
 lives in `~/.cache/tnotify/pending/` (`TNOTIFY_STATE_DIR`); the `TNOTIFY_SETTLE` environment variable overrides the phone setting.
 
+**Answered elsewhere:** if you answer a question in the terminal while the phone still shows it, the phone
+notification and popup go away (via `PostToolUse`, or because the bridge notices the waiting hook's connection
+closed). Likewise "done" and "needs input" disappear as soon as Claude works again (next prompt or tool call).
+
 Set `TNOTIFY_HOOKS=0` to disable the hooks, and `TNOTIFY_QUESTION_TIMEOUT` (seconds) to change how long a question waits.
 
 ## Bridge API
 
 Every request needs `Authorization: Bearer <token>`, with JSON bodies. Endpoints: `GET /health`, `GET|POST /mode`, `POST /notify`,
-`POST /ask`, `POST /choose {questions:[{question, header, multiSelect, options:[{label, description, preview?, html?}]}], timeout}`
-→ `{status: answered|terminal|timeout|dismissed, answers}`, plus `/dialog`, `/toast`, `/vibrate` and `/remove`.
+`POST /ask`, `POST /choose {questions:[{question, header, multiSelect, options:[{label, description, preview?, html?}]}], timeout, session?}`
+→ `{status: answered|terminal|timeout|dismissed|cancelled, answers}`, plus `/dialog`, `/toast`, `/vibrate`, `/remove`
+and `POST /cancel {session}` (cancels that session's open questions; a disconnected client cancels its own too).
 Commands run as argument lists, never through a shell. Notification buttons reply through `/_reply` and `/_open`
 with one-time nonces, so the token never appears in a notification.
 

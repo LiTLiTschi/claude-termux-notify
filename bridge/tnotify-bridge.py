@@ -10,7 +10,9 @@ import hmac
 import json
 import os
 import secrets
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -248,12 +250,15 @@ class Pending:
         self.questions = None
         self.popup_status = None
         self.answers = {}
+        self.session = None
         self.nonce = secrets.token_urlsafe(16)
 
 
 class Bridge:
     ROUTES = {"/notify": "notify", "/ask": "ask", "/dialog": "dialog", "/choose": "choose",
-              "/toast": "toast", "/vibrate": "vibrate", "/remove": "remove"}
+              "/toast": "toast", "/vibrate": "vibrate", "/remove": "remove",
+              "/cancel": "cancel"}
+    WAITING = ("ask", "choose")  # long requests: told whether their client is still connected
 
     def __init__(self, token, port, run=None, presenter=None):
         self.presenter = presenter
@@ -459,17 +464,30 @@ class Bridge:
     def _gui_ready(self):
         return self.presenter is not None and getattr(self.presenter, "ready", False)
 
-    def _question(self, questions, timeout, notification):
+    def cancel(self, d):
+        """The question was answered elsewhere (in the terminal): drop the session's open questions."""
+        session = s(d.get("session"), 200)
+        with self.lock:
+            hits = [p for p in self.pending.values() if session and p.session == session]
+        for p in hits:
+            p.status = "cancelled"
+            p.event.set()
+        if hits:
+            self.log("info", f"{len(hits)} question(s) answered elsewhere")
+        return 200, {"ok": True, "cancelled": len(hits)}
+
+    def _question(self, questions, timeout, notification, session=None, alive=None):
         self.log("info", f"question: {questions[0]['question'][:60]}")
-        status, answers, p = self._ask_questions(questions, timeout, notification)
+        status, answers, p = self._ask_questions(questions, timeout, notification, session, alive)
         self.log("error" if status == "error" else "info",
                  f"question {status}" + (f": {answers.get('error')}" if status == "error" else ""))
         return status, answers, p
 
-    def _ask_questions(self, questions, timeout, notification):
+    def _ask_questions(self, questions, timeout, notification, session=None, alive=None):
         """Shared flow for ask/choose. Desk mode with a ready popup shows it directly; otherwise
         a notification is posted (its text opens the popup). Returns (status, answers, pending)."""
         rid, p = self._new_pending(questions)
+        p.session = session
         nid = f"tnotify-q-{rid}"
         popup = False
         if read_mode() == "desk" and self._gui_ready():
@@ -484,8 +502,10 @@ class Bridge:
                 rc, _, err = self.post(argv, configured_vibration(), timeout=60)
                 if rc != 0:
                     return "error", {"error": (err or "").strip() or f"exit {rc}"}, p
-            if not p.event.wait(timeout if timeout > 0 else None):
+            if not self._wait(p, timeout, alive):
                 return "timeout", {}, p
+            if p.status == "cancelled":
+                return "cancelled", {}, p
             if p.status == "popup":
                 return p.popup_status, p.answers, p
             first = questions[0]
@@ -504,6 +524,20 @@ class Bridge:
                     pass
             if not popup:
                 self.fire([which("termux-notification-remove"), nid])
+
+    @staticmethod
+    def _wait(p, timeout, alive):
+        """Wait for an answer; a client that went away (hook killed) counts as cancelled."""
+        deadline = time.monotonic() + timeout if timeout > 0 else None
+        while True:
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                return False
+            if p.event.wait(min(left, 0.5) if left is not None else 0.5):
+                return True
+            if alive is not None and not alive():
+                p.status = "cancelled"
+                return True
 
     def _open_cb(self, rid, nonce):
         url = f"http://127.0.0.1:{self.port}/_open/{rid}?k={nonce}"
@@ -571,7 +605,7 @@ class Bridge:
             answers[q["question"]] = answer
         self._popup_cb(p)("answered", answers)
 
-    def ask(self, d):
+    def ask(self, d, alive=None):
         question = s(d.get("content"))
         questions = [{"question": question or "Claude asks", "header": s(d.get("title"), 40),
                       "multiSelect": False, "options": []}]
@@ -583,14 +617,15 @@ class Bridge:
                     "--button2", "OK", "--button2-action", self._cb(rid, p.nonce, "dismissed"),
                     "--on-delete", self._cb(rid, p.nonce, "dismissed")]
 
-        status, answers, _ = self._question(questions, num(d.get("timeout"), 600.0), notification)
+        status, answers, _ = self._question(questions, num(d.get("timeout"), 600.0), notification,
+                                            session=s(d.get("session"), 200) or None, alive=alive)
         if status == "error":
             return 502, {"ok": False, **answers}
         if status == "answered":
             return 200, {"ok": True, "status": "reply", "reply": answers.get(questions[0]["question"], "")}
         return 200, {"ok": True, "status": "timeout" if status == "timeout" else "dismissed", "reply": ""}
 
-    def choose(self, d):
+    def choose(self, d, alive=None):
         try:
             questions = validate_questions(d.get("questions"))
         except ValueError as e:
@@ -611,7 +646,8 @@ class Bridge:
                 argv += [f"--button{n}", b["label"], f"--button{n}-action", action]
             return argv
 
-        status, answers, _ = self._question(questions, num(d.get("timeout"), 600.0), notification)
+        status, answers, _ = self._question(questions, num(d.get("timeout"), 600.0), notification,
+                                            session=s(d.get("session"), 200) or None, alive=alive)
         if status == "error":
             return 502, {"ok": False, **answers}
         return 200, {"ok": True, "status": status, "answers": answers if status == "answered" else {}}
@@ -691,6 +727,14 @@ def make_handler(bridge):
             except (BrokenPipeError, ConnectionResetError):
                 pass  # client gave up (e.g. a hook with a short timeout)
 
+        def _client_alive(self):
+            """False once the client closed its end (e.g. the hook was killed)."""
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return not readable or bool(self.connection.recv(1, socket.MSG_PEEK))
+            except (OSError, ValueError):
+                return False
+
         def _authed(self):
             h = self.headers.get("Authorization", "")
             ok = h.startswith("Bearer ") and hmac.compare_digest(h[7:].strip(), bridge.token)
@@ -754,7 +798,8 @@ def make_handler(bridge):
             except ValueError:
                 return self._send(400, {"ok": False, "error": "body must be a JSON object"})
             try:
-                code, obj = getattr(bridge, name)(d)
+                kw = {"alive": self._client_alive} if name in Bridge.WAITING else {}
+                code, obj = getattr(bridge, name)(d, **kw)
             except Exception as e:  # never crash the server
                 code, obj = 500, {"ok": False, "error": f"{type(e).__name__}: {e}"}
             self._send(code, obj)
