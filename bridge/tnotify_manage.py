@@ -73,6 +73,8 @@ SETTINGS += [
     ("notes", "popup", lambda v: v in ("popup", "toast"),
      "tapped notification text: popup, or toast (questions then use only the GUI popup)", "now"),
     ("toast_duration", "5", _seconds, "seconds a toast stays (made of 2 s / 3.5 s toasts, never shorter)", "now"),
+    ("toast_gap", "0", lambda v: bool(re.match(r"^\d+(\.\d+)?$", v)) and float(v) <= 10,
+     "seconds between chained toasts, counted toward toast_duration (0 = none)", "now"),
     ("debug", "off", lambda v: v in ("off", "error", "all"), "toasts on the phone: off, error, all", "now"),
 ]
 NORMALISE = {"idle": _idle_norm}

@@ -169,18 +169,22 @@ def settle_seconds():
 TOAST_SHORT, TOAST_LONG = 2.0, 3.5  # Android's only toast lengths (LENGTH_SHORT / LENGTH_LONG)
 
 
-def toast_plan(seconds):
-    """Short/long toasts shown one after another: the total closest to `seconds`, never below it
-    (ties: fewer toasts). Long ones first."""
+def toast_plan(seconds, gap=0.0):
+    """Short/long toasts shown one after another, with `gap` seconds between them: the total (toasts + gaps)
+    closest to `seconds`, never below it (ties: fewer toasts). Long ones first."""
     if seconds <= 0:
         return []
     best = None
     for longs in range(int(seconds // TOAST_LONG) + 2):
-        rest = max(0.0, seconds - longs * TOAST_LONG)
-        shorts = int(-(-rest // TOAST_SHORT))  # ceil
-        total = longs * TOAST_LONG + shorts * TOAST_SHORT
-        key = (total, longs + shorts)
-        if longs + shorts and (best is None or key < best[0]):
+        shorts = 0
+        while True:
+            n = longs + shorts
+            total = longs * TOAST_LONG + shorts * TOAST_SHORT + gap * max(0, n - 1)
+            if n and total >= seconds - 1e-9:
+                break
+            shorts += 1
+        key = (round(total, 6), n)
+        if best is None or key < best[0]:
             best = (key, longs, shorts)
     return ["long"] * best[1] + ["short"] * best[2]
 
@@ -188,6 +192,15 @@ def toast_plan(seconds):
 def note_mode():
     """popup: a tapped notification opens a popup (termux-dialog without Termux:GUI); toast: it shows a toast."""
     return "toast" if phone_config().get("TNOTIFY_NOTES") == "toast" else "popup"
+
+
+def toast_gap():
+    """Pause in seconds between chained toasts (0: the next one is queued so it follows at once)."""
+    try:
+        v = float(phone_config().get("TNOTIFY_TOAST_GAP", "0"))
+    except ValueError:
+        return 0.0
+    return v if 0 <= v <= 10 else 0.0
 
 
 def toast_seconds():
@@ -279,11 +292,12 @@ class Bridge:
     # ---- toasts and debug log ------------------------------------------
     def show_toast(self, text, error=False):
         """Show `text` for the toast_duration setting, made of short/long toasts (see toast_plan)."""
-        threading.Thread(target=self._play_toast, args=(text, error, toast_seconds()), daemon=True).start()
+        threading.Thread(target=self._play_toast, args=(text, error, toast_seconds(), toast_gap()),
+                         daemon=True).start()
 
-    def _play_toast(self, text, error, seconds):
+    def _play_toast(self, text, error, seconds, gap=0.0):
         with self.toast_lock:  # one message at a time; Android drops toasts past 5 queued per app
-            plan = toast_plan(seconds)
+            plan = toast_plan(seconds, gap)
             for i, kind in enumerate(plan):
                 argv = [which("termux-toast")] + (["-s"] if kind == "short" else []) + (["-b", "red"] if error else [])
                 try:
@@ -291,8 +305,10 @@ class Bridge:
                 except Exception as e:
                     print(f"[tnotify] termux-toast error: {e}", file=sys.stderr)
                     return
-                if i + 1 < len(plan):  # queue the next one just before this one ends, so there is no gap
-                    self.sleep(max(0.0, (TOAST_SHORT if kind == "short" else TOAST_LONG) - 0.3))
+                if i + 1 < len(plan):
+                    shown = TOAST_SHORT if kind == "short" else TOAST_LONG
+                    # no gap: queue the next one just before this one ends, so it follows at once
+                    self.sleep(shown + gap if gap > 0 else max(0.0, shown - 0.3))
 
     def log(self, level, msg, toast=False):
         """Bridge log line; also a toast on the phone when the debug setting asks for it (or `toast`)."""
