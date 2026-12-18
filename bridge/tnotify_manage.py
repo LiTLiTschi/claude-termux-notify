@@ -60,6 +60,21 @@ def _idle_norm(v):
 
 SETTINGS.append(("idle", "turn", _idle_ok,
                  "when 'done' is sent: turn (every turn) or any of agents,shells", "now"))
+SETTINGS.append(("settle", "10", lambda v: bool(re.match(r"^\d{1,3}$", v)) and int(v) <= 600,
+                 "seconds Claude must stay quiet before 'done' is sent (0 = at once)", "now"))
+def _seconds(v):
+    try:
+        return 0 < float(v) <= 120 and bool(re.match(r"^\d+(\.\d+)?$", v))
+    except ValueError:
+        return False
+
+
+SETTINGS += [
+    ("notes", "popup", lambda v: v in ("popup", "toast"),
+     "tapped notification text: popup, or toast (questions then use only the GUI popup)", "now"),
+    ("toast_duration", "5", _seconds, "seconds a toast stays (made of 2 s / 3.5 s toasts, never shorter)", "now"),
+    ("debug", "off", lambda v: v in ("off", "error", "all"), "toasts on the phone: off, error, all", "now"),
+]
 NORMALISE = {"idle": _idle_norm}
 BY_NAME = {s[0]: s for s in SETTINGS}
 
@@ -325,8 +340,15 @@ def show():
     return "\n".join(f"{n.ljust(width)} = {get(n)}" for n, *_ in SETTINGS)
 
 
+VIBRATE_HINT = ("hint: turn vibration off once for the notification channel in Android settings\n"
+                "      (Settings > Apps > Termux:API > Notifications > Claude-tnotify), or the default buzz plays too.")
+
+
 def _msg(name, applies):
-    return f"{name} = {get(name)}" + ("   (applies after: tnotify restart)" if applies == "restart" else "")
+    msg = f"{name} = {get(name)}" + ("   (applies after: tnotify restart)" if applies == "restart" else "")
+    if name == "vibrate" and get(name) not in ("off", "", None):
+        msg += "\n" + VIBRATE_HINT
+    return msg
 
 
 def _pick_idle():
@@ -355,7 +377,7 @@ def menu():
     while True:
         print()
         for i, (n, _, _, hint, _) in enumerate(SETTINGS, 1):
-            print(f"  {i}) {n.ljust(12)} = {get(n) or '-':<22} {hint}")
+            print(f"  {str(i) + ')':>3} {n.ljust(12)} = {get(n) or '-':<22} {hint}")
         try:
             choice = input("Setting to change (number, Enter to finish): ").strip()
         except EOFError:

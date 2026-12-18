@@ -68,6 +68,11 @@ class ConfigTests(ManageBase):
         self.assertIn("TNOTIFY_TOKEN=keep-me", self.config_text())
         self.assertIn("TNOTIFY_VIBRATE=300,100,300", self.config_text())
 
+    def test_custom_vibration_prints_channel_hint(self):
+        out = self.tn("config", "set", "vibrate", "300,100,300").stdout
+        self.assertIn("Claude-tnotify", out)
+        self.assertNotIn("Claude-tnotify", self.tn("config", "set", "vibrate", "off").stdout)
+
     def test_invalid_values_rejected(self):
         for key, value in (("connection", "carrier-pigeon"), ("vibrate", "buzz"), ("port", "99999"),
                            ("sound", "loud"), ("server", "no spaces allowed"), ("nonsense", "x")):
@@ -217,6 +222,39 @@ class IdleSettingTests(ManageBase):
             if " idle " in f" {line} ":
                 return int(line.strip().split(")")[0])
         self.fail(p.stdout)
+
+
+class SettleSettingTests(ManageBase):
+    def test_default_and_set(self):
+        self.assertEqual(self.tn("config", "get", "settle").stdout.strip(), "10")
+        self.assertEqual(self.tn("config", "set", "settle", "3").returncode, 0)
+        self.assertIn("TNOTIFY_SETTLE=3", self.config_text())
+        self.assertEqual(self.tn("config", "set", "settle", "0").returncode, 0)
+
+    def test_invalid_rejected(self):
+        for v in ("-1", "abc", "", "1000"):
+            with self.subTest(v=v):
+                self.assertNotEqual(self.tn("config", "set", "settle", v).returncode, 0)
+
+
+class NoteSettingTests(ManageBase):
+    def test_defaults(self):
+        for name, value in (("notes", "popup"), ("toast_duration", "5"), ("debug", "off")):
+            with self.subTest(name=name):
+                self.assertEqual(self.tn("config", "get", name).stdout.strip(), value)
+
+    def test_valid_values(self):
+        for name, value in (("notes", "toast"), ("notes", "popup"), ("toast_duration", "2"),
+                            ("toast_duration", "7.5"), ("debug", "error"), ("debug", "all"), ("debug", "off")):
+            with self.subTest(name=name, value=value):
+                self.assertEqual(self.tn("config", "set", name, value).returncode, 0)
+                self.assertEqual(self.tn("config", "get", name).stdout.strip(), value)
+
+    def test_invalid_rejected(self):
+        for name, value in (("notes", "dialog"), ("toast_duration", "0"), ("toast_duration", "121"),
+                            ("toast_duration", "abc"), ("debug", "verbose")):
+            with self.subTest(name=name, value=value):
+                self.assertNotEqual(self.tn("config", "set", name, value).returncode, 0)
 
 
 if __name__ == "__main__":

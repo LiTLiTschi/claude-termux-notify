@@ -16,6 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["TNOTIFY_CONFIG_DIR"] = tempfile.mkdtemp()
+os.environ["TNOTIFY_SETTLE"] = "0"  # hooks notify at once unless a test sets a settle time
 
 
 def load(name, rel):
@@ -429,20 +430,80 @@ class PopupTests(ChooseTests):
             f.write(text)
         self.addCleanup(os.unlink, path)
 
-    def test_configured_vibration_and_sound_apply_to_all_notifications(self):
-        self.write_config("TNOTIFY_VIBRATE=300,100,300\nTNOTIFY_SOUND=on\n")
+    def vibrations(self, n=None):
+        """Durations passed to termux-vibrate, once the background player has finished."""
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            d = [c[c.index("-d") + 1] for c in self.runner.calls if os.path.basename(c[0]) == "termux-vibrate"]
+            if n is None or len(d) >= n:
+                return d
+            time.sleep(0.02)
+        self.fail(f"expected {n} termux-vibrate calls, got {self.runner.calls}")
+
+    def test_custom_vibration_uses_own_channel_and_plays_pattern(self):
+        self.write_config("TNOTIFY_VIBRATE=300,100,250,50,200\nTNOTIFY_SOUND=on\n")
+        slept = []
+        self.bridge.sleep = slept.append
+        self.cli("notify", "x")
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertEqual(argv[argv.index("--channel") + 1], "tnotify")
+        self.assertNotIn("--vibrate", argv)
+        self.assertIn("--sound", argv)
+        self.assertEqual(self.vibrations(3), ["300", "250", "200"])
+        self.assertEqual(len(slept), 4)  # waits for on, off, on, off between the calls
+        for got, want in zip(slept, [0.3, 0.1, 0.25, 0.05]):
+            self.assertAlmostEqual(got, want, delta=0.05)
+        for c in self.runner.calls:
+            if os.path.basename(c[0]) == "termux-vibrate":
+                self.assertNotIn("-f", c)  # a silent ringer stays silent
+        chan = [c for c in self.runner.calls if "tnotify" in c and "--channel" not in c]
+        self.assertEqual(len(chan), 1)
+        self.assertIn("Claude-tnotify", chan[0])
+
+    def test_channel_created_once_before_first_notification(self):
+        self.write_config("TNOTIFY_VIBRATE=100\n")
+        self.bridge.sleep = lambda s: None
+        self.cli("notify", "a")
+        self.cli("notify", "b")
+        self.wait_calls(2, "termux-notification")
+        creates = [c for c in self.runner.calls if "Claude-tnotify" in c]
+        self.assertEqual(len(creates), 1)
+        first_note = next(i for i, c in enumerate(self.runner.calls) if os.path.basename(c[0]) == "termux-notification")
+        self.assertLess(self.runner.calls.index(creates[0]), first_note)
+
+    def test_questions_use_custom_vibration_too(self):
+        self.write_config("TNOTIFY_VIBRATE=300,100,300\n")
+        self.bridge.sleep = lambda s: None
+        self.runner.on_notify = lambda a: press(a, "--button1-action")
+        self.choose([q("A?", ["1", "2"])])
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertEqual(argv[argv.index("--channel") + 1], "tnotify")
+        self.assertEqual(self.vibrations(2), ["300", "300"])
+
+    def test_falls_back_to_notification_vibrate_without_channel_support(self):
+        self.write_config("TNOTIFY_VIBRATE=300,100,300\n")
+        orig = self.runner.__call__
+
+        def failing(argv, timeout=None):
+            if "Claude-tnotify" in argv:
+                self.runner.calls.append(argv)
+                return 1, "", "no such command"
+            return orig(argv, timeout=timeout)
+        self.bridge.run = failing
         self.cli("notify", "x")
         argv = self.wait_calls(1, "termux-notification")[0]
         self.assertEqual(argv[argv.index("--vibrate") + 1], "300,100,300")
-        self.assertIn("--sound", argv)
-        self.runner.on_notify = lambda a: press(a, "--button1-action")
-        self.choose([q("A?", ["1", "2"])])
-        argv = self.wait_calls(2, "termux-notification")[1]
-        self.assertEqual(argv[argv.index("--vibrate") + 1], "300,100,300")
+        self.assertNotIn("--channel", argv)
+        time.sleep(0.2)
+        self.assertEqual(self.vibrations(), [])
 
     def test_vibration_off_by_default(self):
         self.cli("notify", "x")
-        self.assertNotIn("--vibrate", self.wait_calls(1, "termux-notification")[0])
+        argv = self.wait_calls(1, "termux-notification")[0]
+        self.assertNotIn("--vibrate", argv)
+        self.assertNotIn("--channel", argv)
+        time.sleep(0.2)
+        self.assertEqual([c for c in self.runner.calls if os.path.basename(c[0]) != "termux-notification"], [])
 
     def test_tapping_plain_notification_opens_full_text_popup(self):
         self.cli("notify", "short", "-t", "Build")
@@ -504,6 +565,145 @@ class DialogFallbackTests(ChooseTests):
         self.runner.dialog_out = '{"code":-2,"text":""}'
         self.runner.on_notify = lambda argv: press(argv, "--action")
         self.assertEqual(self.choose([q("A?", ["1", "2"])], timeout=1)["status"], "timeout")
+
+
+class ToastPlanTests(unittest.TestCase):
+    """A toast of N seconds is made of short (2 s) and long (3.5 s) toasts: the total closest to N, never below."""
+
+    def test_plans(self):
+        for secs, plan in [(1, ["short"]), (2, ["short"]), (3, ["long"]), (3.5, ["long"]), (4, ["short", "short"]),
+                           (5, ["long", "short"]), (6, ["short", "short", "short"]), (7, ["long", "long"]),
+                           (9, ["long", "long", "short"]), (0, [])]:
+            with self.subTest(secs=secs):
+                self.assertEqual(bridge_mod.toast_plan(secs), plan)
+
+    def test_never_below_and_closest(self):
+        for tenths in range(1, 400):
+            n = tenths / 10
+            plan = bridge_mod.toast_plan(n)
+            total = sum(2 if p == "short" else 3.5 for p in plan)
+            self.assertGreaterEqual(total, n)
+            self.assertLess(total - n, 2, n)
+
+
+class NoteModeTests(ChooseTests):
+    """notes=toast: plain notification text as a toast; questions only in the GUI popup, never termux-dialog."""
+    gui = True
+
+    def make_presenter(self):
+        return FakePresenter(ready=self.gui)
+
+    def setUp(self):
+        super().setUp()
+        self.cfgfile = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "config")
+        self.addCleanup(lambda: os.path.exists(self.cfgfile) and os.unlink(self.cfgfile))
+        self.slept = []
+        self.bridge.sleep = self.slept.append
+
+    def config(self, **kv):
+        with open(self.cfgfile, "w") as f:
+            f.writelines(f"TNOTIFY_{k.upper()}={v}\n" for k, v in kv.items())
+
+    def toasts(self, n=1):
+        return self.wait_calls(n, "termux-toast")
+
+    def tap_note(self, text="hello there", title="Hi"):
+        self.cli("notify", text, "-t", title)
+        press(self.wait_calls(1, "termux-notification")[0], "--action")
+
+    def test_popup_mode_is_default(self):
+        self.tap_note()
+        deadline = time.time() + 5
+        while not self.presenter.infos and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.presenter.infos, [("Hi", "hello there")])
+
+    def test_toast_mode_shows_note_as_toasts_for_duration(self):
+        self.config(notes="toast", toast_duration="5")
+        self.tap_note()
+        self.toasts(2)
+        time.sleep(0.2)
+        calls = self.wait_calls(1, "termux-toast")
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("-s", calls[0])          # long first ...
+        self.assertIn("-s", calls[1])             # ... then short: 3.5 + 2 = 5.5 >= 5
+        self.assertEqual(calls[0][-1], "Hi\nhello there")
+        self.assertEqual(self.presenter.infos, [])
+        self.assertNotIn("termux-dialog", [os.path.basename(c[0]) for c in self.runner.calls])
+
+    def test_toast_mode_question_uses_gui(self):
+        self.config(notes="toast")
+        self.presenter.on_present = answer_later("answered", {"A?": "2"})
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        self.assertEqual(self.choose([q("A?", ["1", "2"])])["answers"], {"A?": "2"})
+
+
+class NoteModeNoGuiTests(NoteModeTests):
+    gui = False
+
+    def test_popup_mode_is_default(self):
+        self.tap_note()
+        self.assertEqual(self.wait_calls(1, "termux-dialog")[0][1], "confirm")
+
+    def test_toast_mode_question_without_gui_shows_error_toast(self):
+        self.config(notes="toast", toast_duration="2")
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        res = self.choose([q("A?", ["1", "2"])], timeout=1)
+        self.assertEqual(res["status"], "timeout")
+        toast = self.toasts(1)[0]
+        self.assertIn("-s", toast)
+        self.assertEqual(toast[toast.index("-b") + 1], "red")
+        self.assertIn("Termux:GUI", toast[-1])
+        self.assertNotIn("termux-dialog", [os.path.basename(c[0]) for c in self.runner.calls])
+
+    def test_toast_mode_question_uses_gui(self):
+        pass
+
+    def test_toast_mode_note_without_gui_still_toasts(self):
+        self.config(notes="toast", toast_duration="2")
+        self.tap_note()
+        self.assertEqual(self.toasts(1)[0][-1], "Hi\nhello there")
+
+
+class DebugTests(NoteModeTests):
+    gui = False
+
+    def test_off_by_default_no_toasts(self):
+        self.cli("notify", "x")
+        self.wait_calls(1, "termux-notification")
+        time.sleep(0.3)
+        self.assertEqual([c for c in self.runner.calls if os.path.basename(c[0]) == "termux-toast"], [])
+
+    def test_error_level_toasts_errors_in_red(self):
+        self.config(debug="error", toast_duration="2")
+        self.bridge.log("error", "boom")
+        toast = self.toasts(1)[0]
+        self.assertEqual((toast[toast.index("-b") + 1], toast[-1]), ("red", "tnotify error: boom"))
+        self.bridge.log("info", "fine")
+        time.sleep(0.3)
+        self.assertEqual(len([c for c in self.runner.calls if os.path.basename(c[0]) == "termux-toast"]), 1)
+
+    def test_all_level_toasts_info_too(self):
+        self.config(debug="all", toast_duration="2")
+        self.cli("notify", "x")
+        toast = self.toasts(1)[0]
+        self.assertNotIn("-b", toast)
+        self.assertIn("notification", toast[-1])
+
+    def test_popup_fallback_is_logged_as_error(self):
+        self.config(debug="error", toast_duration="2")
+        self.tap_note()
+        self.wait_calls(1, "termux-dialog")
+        self.assertIn("Termux:GUI", self.toasts(1)[0][-1])
+
+    def test_popup_mode_is_default(self):
+        pass
+
+    def test_toast_mode_question_uses_gui(self):
+        pass
+
+    def test_toast_mode_shows_note_as_toasts_for_duration(self):
+        pass
 
 
 class GuiStartupTests(unittest.TestCase):
@@ -806,6 +1006,110 @@ class IdleTests(Base):
             hooks = json.load(f)["hooks"]
         for ev in ("SubagentStart", "SubagentStop"):
             self.assertIn("notify-hook.py", hooks[ev][0]["hooks"][0]["command"])
+
+
+class SettleTests(Base):
+    """settle: "done" waits a few seconds and is dropped if Claude starts another turn meanwhile."""
+    SETTLE = "0.6"
+
+    def setUp(self):
+        super().setUp()
+        self.state = tempfile.mkdtemp()
+        self.cfgfile = os.path.join(os.environ["TNOTIFY_CONFIG_DIR"], "config")
+        self.addCleanup(lambda: os.path.exists(self.cfgfile) and os.unlink(self.cfgfile))
+
+    notified = IdleTests.notified
+
+    def run_hook(self, ev, **env):
+        env.setdefault("TNOTIFY_SETTLE", self.SETTLE)
+        env.setdefault("TNOTIFY_STATE_DIR", self.state)
+        env.setdefault("TNOTIFY_CLAUDE_PID", str(os.getpid()))
+        return subprocess.run([sys.executable, os.path.join(ROOT, "hooks/notify-hook.py")],
+                              input=json.dumps(ev), text=True, capture_output=True,
+                              env=dict(os.environ, **env), timeout=20)
+
+    def transcript(self, *entries, session="s1"):
+        path = os.path.join(self.state, session + ".jsonl")
+        with open(path, "a") as f:
+            for e in entries:
+                f.write(json.dumps(e) + "\n")
+        return path
+
+    def stop(self, text="done", session="s1"):
+        path = self.transcript({"type": "assistant", "message": {"role": "assistant", "content": text}},
+                               session=session)
+        return self.run_hook({"hook_event_name": "Stop", "session_id": session, "cwd": "/p",
+                              "transcript_path": path, "last_assistant_message": text})
+
+    def wait_settle(self):
+        time.sleep(float(self.SETTLE) + 0.8)
+
+    def contents(self):
+        out = []
+        for c in self.runner.calls:
+            if os.path.basename(c[0]) == "termux-notification":
+                out.append(c[c.index("-c") + 1])
+        return out
+
+    def test_hook_returns_without_waiting(self):
+        t = time.time()
+        self.assertEqual(self.stop().returncode, 0)
+        self.assertLess(time.time() - t, float(self.SETTLE))
+        self.assertEqual(self.notified(), 0)
+
+    def test_quiet_session_notifies_after_settle(self):
+        self.stop()
+        self.wait_settle()
+        self.assertEqual(self.notified(), 1)
+
+    def test_new_turn_in_transcript_cancels(self):
+        self.stop()
+        self.transcript({"type": "system", "subtype": "stop_hook_summary"})
+        self.transcript({"type": "user", "message": {"role": "user", "content": "<task-notification>"}})
+        self.wait_settle()
+        self.assertEqual(self.notified(), 0)
+
+    def test_system_entries_do_not_cancel(self):
+        self.stop()
+        self.transcript({"type": "system", "subtype": "stop_hook_summary"})
+        self.wait_settle()
+        self.assertEqual(self.notified(), 1)
+
+    def test_user_prompt_cancels(self):
+        self.stop()
+        self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/p", "prompt": "go on"})
+        self.wait_settle()
+        self.assertEqual(self.notified(), 0)
+
+    def test_later_stop_replaces_earlier(self):
+        self.stop("first")
+        self.stop("second")
+        self.wait_settle()
+        self.assertEqual(self.contents(), ["second"])
+
+    def test_sessions_are_independent(self):
+        self.stop(session="a")
+        self.stop(session="b")
+        self.wait_settle()
+        self.assertEqual(self.notified(), 2)
+
+    def test_silent_during_settle_drops_done(self):
+        self.stop()
+        self.cli("mode", "silent")
+        self.wait_settle()
+        self.assertEqual(self.notified(), 0)
+
+    def test_needs_input_is_not_delayed(self):
+        self.run_hook({"hook_event_name": "Notification", "session_id": "s1", "message": "perm",
+                       "notification_type": "permission_prompt", "cwd": "/p"})
+        self.assertEqual(self.notified(), 1)
+
+    def test_settle_from_phone_config(self):
+        with open(self.cfgfile, "w") as f:
+            f.write("TNOTIFY_SETTLE=7\n")
+        self.assertEqual(client.call("/mode")["settle"], 7.0)
+        os.unlink(self.cfgfile)
+        self.assertEqual(client.call("/mode")["settle"], 10.0)
 
 
 if __name__ == "__main__":
