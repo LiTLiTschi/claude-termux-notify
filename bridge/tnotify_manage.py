@@ -357,7 +357,7 @@ def menu():
     while True:
         print()
         for i, (n, _, _, hint, _) in enumerate(SETTINGS, 1):
-            print(f"  {i}) {n.ljust(12)} = {get(n) or '-':<22} {hint}")
+            print(f"  {str(i) + ')':>3} {n.ljust(12)} = {get(n) or '-':<22} {hint}")
         try:
             choice = input("Setting to change (number, Enter to finish): ").strip()
         except EOFError:
