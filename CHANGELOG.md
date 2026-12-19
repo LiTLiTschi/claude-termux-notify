@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-19)
 - **`tnotify update [--check]`** updates tnotify itself. In a git checkout (the phone) it fetches, fast-forwards the current branch from its upstream (it refuses with local changes or a diverged branch), lists the new commits and restarts the bridge if it was running. Installed as a Claude Code plugin (the server), it runs `claude plugin marketplace update` and `claude plugin update`. `--check` only reports. `tnotify stop`/`restart` now also find a bridge started from another checkout (by the pid file).
 - Fix: a question notification no longer disappears when you tap its text. Termux:API clears it on tap (even with `--ongoing`), so when the popup failed ("Answer with the notification buttons…") the buttons were already gone. The bridge now posts it again silently (`--alert-once`, same id) and removes it only once the question is answered, timed out or cancelled. Also fixed: `tnotify ask --id X` now removes notification `X` when done.
 - Questions no longer fall back to `termux-dialog` when the Termux:GUI popup cannot open (also with `notes popup`): a red toast explains it and the notification stays, so you can tap it again to retry or answer with its buttons. Plain notifications still fall back to `termux-dialog`.

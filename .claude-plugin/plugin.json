@@ -1,7 +1,7 @@
 {
   "name": "claude-termux-notify",
-  "version": "0.3.0",
-  "description": "Talk to your Android phone via Termux:API/GUI: notifications, AskUserQuestion answered on the phone, popups with HTML mockups; desk/away/silent modes; localhost, remote IP or reverse SSH.",
+  "version": "0.4.0",
+  "description": "Talk to your Android phone via Termux:API/GUI: notifications, AskUserQuestion answered on the phone, popups with rendered HTML; desk/away/silent modes; localhost, remote IP or reverse SSH.",
   "author": {
     "name": "LiTLiTschi"
   },
