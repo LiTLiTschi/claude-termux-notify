@@ -96,12 +96,19 @@ def _agents_file(session):
 
 
 def _load_agents(path):
+    """{agent_id: {"t": start time, "pid": Claude's pid or None}}; old files held bare start times."""
     try:
         with open(path) as f:
             data = json.load(f)
-        return {k: float(v) for k, v in data.items()} if isinstance(data, dict) else {}
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError):
         return {}
+    agents = {}
+    for k, v in (data.items() if isinstance(data, dict) else ()):
+        try:
+            agents[k] = {"t": float(v["t"]), "pid": v.get("pid")} if isinstance(v, dict) else {"t": float(v), "pid": None}
+        except (KeyError, TypeError, ValueError):
+            continue
+    return agents
 
 
 def track_agent(ev):
@@ -109,7 +116,7 @@ def track_agent(ev):
     agents = _load_agents(path)
     aid = str(ev.get("agent_id") or "")
     if ev.get("hook_event_name") == "SubagentStart":
-        agents[aid] = time.time()
+        agents[aid] = {"t": time.time(), "pid": claude_pid()}
     else:
         agents.pop(aid, None)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -119,9 +126,54 @@ def track_agent(ev):
     os.replace(tmp, path)
 
 
-def running_agents(session):
+def _alive(pid):
+    if not pid:
+        return True  # unknown: rely on the other checks
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError, TypeError, OSError):
+        return True
+    return _stat(int(pid))[0] not in ("Z", "X")
+
+
+INTERRUPTED = "[Request interrupted by user"
+
+
+def _interrupted(transcript_path, session, aid):
+    """True if the subagent's own transcript ends with an interruption: Claude Code sends no
+    SubagentStop for an agent stopped with Esc, so without this it would count as running."""
+    if not transcript_path:
+        return False
+    path = os.path.join(os.path.dirname(transcript_path), session or "", "subagents", f"agent-{aid}.jsonl")
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 20_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("type") not in ("user", "assistant"):
+            continue
+        content = (e.get("message") or {}).get("content")
+        texts = [content] if isinstance(content, str) else \
+            [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+        return e.get("type") == "user" and any(t.startswith(INTERRUPTED) for t in texts)
+    return False
+
+
+def running_agents(session, transcript_path=None):
+    """Agents that may still run: not stopped, not interrupted, started by a Claude that still runs."""
     now = time.time()
-    return [a for a, t in _load_agents(_agents_file(session)).items() if now - t < AGENT_TTL]
+    return [a for a, info in _load_agents(_agents_file(session)).items()
+            if now - info["t"] < AGENT_TTL and _alive(info["pid"])
+            and not _interrupted(transcript_path, session, a)]
 
 
 def _stat(pid):
@@ -227,7 +279,7 @@ def skip_permission(ev, state):
 
 def busy(ev, conditions):
     """Why the session is not idle yet, or "" when 'done' may be sent."""
-    if "agents" in conditions and running_agents(ev.get("session_id")):
+    if "agents" in conditions and running_agents(ev.get("session_id"), ev.get("transcript_path")):
         return "background agents"
     if "shells" in conditions and background_shells():
         return "background shells"
