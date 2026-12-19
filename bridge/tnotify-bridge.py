@@ -256,6 +256,7 @@ class Pending:
         self.popup_status = None
         self.answers = {}
         self.session = None
+        self.notification = None  # termux-notification argv, to put it back after a tap
         self.nonce = secrets.token_urlsafe(16)
 
 
@@ -503,8 +504,9 @@ class Bridge:
                 popup = False
         try:
             if not popup:
-                argv = notification(rid, p, nid) + ["--action", self._open_cb(rid, p.nonce)] + notification_defaults()
-                rc, _, err = self.post(argv, configured_vibration(), timeout=60)
+                argv = notification(rid, p, nid) + ["--action", self._open_cb(rid, p.nonce)]
+                p.notification = argv
+                rc, _, err = self.post(argv + notification_defaults(), configured_vibration(), timeout=60)
                 if rc != 0:
                     return "error", {"error": (err or "").strip() or f"exit {rc}"}, p
             if not self._wait(p, timeout, alive):
@@ -528,7 +530,8 @@ class Bridge:
                 except Exception:
                     pass
             if not popup:
-                self.fire([which("termux-notification-remove"), nid])
+                argv = p.notification or []
+                self.fire([which("termux-notification-remove"), argv[argv.index("--id") + 1] if "--id" in argv else nid])
 
     @staticmethod
     def _wait(p, timeout, alive):
@@ -560,7 +563,25 @@ class Bridge:
             return 404, {"ok": False, "error": "unknown request"}
         target = self._present_popup if self._gui_ready() else self._no_popup
         threading.Thread(target=target, args=(rid, p), daemon=True).start()
+        threading.Thread(target=self._keep_notification, args=(p,), daemon=True).start()
         return 202, {"ok": True}
+
+    def _keep_notification(self, p):
+        """Tapping the text clears the notification (Termux:API auto-cancels it, even --ongoing).
+        Post it again, silently, so its buttons stay until the question is answered: the popup
+        may fail, or be closed without an answer."""
+        argv = p.notification
+        if not argv or p.event.is_set():
+            return
+        try:
+            rc, _, err = self.run(argv + ["--alert-once"], timeout=60)
+            if rc != 0:
+                self.log("error", f"re-posting the question notification failed: {(err or '').strip() or f'exit {rc}'}")
+        except Exception as e:
+            self.log("error", f"re-posting the question notification: {e}")
+            return
+        if p.event.is_set() and "--id" in argv:  # answered meanwhile: the removal may have run first
+            self.fire([which("termux-notification-remove"), argv[argv.index("--id") + 1]])
 
     def _present_popup(self, rid, p):
         try:
@@ -569,46 +590,11 @@ class Bridge:
             self._no_popup(rid, p, f"Termux:GUI popup failed: {e}")
 
     def _no_popup(self, rid, p, problem=None):
-        """The question popup cannot be shown: termux-dialog (notes=popup) or an error toast (notes=toast)."""
+        """The question popup cannot be shown: say why. The notification stays (see _keep_notification),
+        so the user can tap it again to retry, or answer with its buttons or in the terminal."""
         problem = problem or self.gui_problem()
-        if note_mode() == "toast":
-            return self.log("error", f"{problem}. Answer with the notification buttons or in the terminal.", toast=True)
-        self.log("error", f"{problem}; using termux-dialog")
-        self._dialog_fallback(rid, p)
-
-    def _dialog_value(self, argv):
-        rc, out, _ = self.run(argv, timeout=600)
-        try:
-            res = json.loads(out or "{}")
-        except json.JSONDecodeError:
-            return None
-        return None if rc != 0 or res.get("code") == -2 else res
-
-    def _dialog_fallback(self, rid, p):
-        """Ask each question with termux-dialog (labels only); cancelling leaves the question open."""
-        dlg = which("termux-dialog")
-        answers = {}
-        for q in p.questions:
-            labels = [o["label"].replace(",", " ") for o in q["options"]]
-            if not labels:
-                res = self._dialog_value([dlg, "text", "-t", q["question"]])
-                answer = res and res.get("text", "").strip()
-            elif q.get("multiSelect"):
-                res = self._dialog_value([dlg, "checkbox", "-t", q["question"], "-v", ",".join(labels)])
-                if res and isinstance(res.get("values"), list):
-                    answer = ", ".join(v.get("text", "") for v in res["values"])
-                else:
-                    answer = res and res.get("text", "").strip("[] ")
-            else:
-                res = self._dialog_value([dlg, "radio", "-t", q["question"], "-v", ",".join(labels + ["Other…"])])
-                answer = res and res.get("text", "")
-                if answer == "Other…":
-                    res = self._dialog_value([dlg, "text", "-t", q["question"]])
-                    answer = res and res.get("text", "").strip()
-            if not answer:
-                return
-            answers[q["question"]] = answer
-        self._popup_cb(p)("answered", answers)
+        self.log("error", f"{problem}. Tap the notification to retry, or answer with its buttons"
+                          " or in the terminal.", toast=True)
 
     def ask(self, d, alive=None):
         question = s(d.get("content"))

@@ -389,7 +389,10 @@ AskUserQuestion is answered on the phone automatically. For other cases use {cli
 - notify "text"                                   status only, no answer needed
 - ask "question"                                  free-text answer
 - choose "question" "Label=description" ...       2-4 options (--multi for several answers)
-- choose ... --html "Label=/path/mock.html"       design choices: HTML mockups in the popup
+- choose ... --html "Label=/path/mock.html"       render an HTML card per option in the popup
+HTML rendering: the phone popup renders each option's --html file (inline CSS, no JS, ~360px wide).
+Use it whenever it could even remotely help the user decide: UI/layout/color options, but also
+tables, diagrams, before/after diffs, code side by side, data or trade-off comparisons.
 Pick the lightest kind that fits. Run ask/choose in the background; they block until answered."""
 
 WHERE = {"desk": "The user is at their desk: questions pop up on the phone immediately.",

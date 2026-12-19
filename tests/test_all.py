@@ -45,7 +45,7 @@ class FakeRunner:
     def __call__(self, argv, timeout=None):
         self.calls.append(argv)
         prog = os.path.basename(argv[0])
-        if prog == "termux-notification" and self.on_notify:
+        if prog == "termux-notification" and self.on_notify and "--alert-once" not in argv:  # not re-posts
             self.on_notify(argv)
         if prog == "termux-dialog":
             return 0, (self.dialog_outs.pop(0) if self.dialog_outs else self.dialog_out), ""
@@ -420,6 +420,21 @@ class PopupTests(ChooseTests):
         self.assertEqual(res["answers"], {"A?": "2"})
         self.assertEqual(len(self.presenter.closed), 1)
 
+    def test_tap_puts_notification_back_until_answered(self):
+        self.runner.on_notify = lambda argv: press(argv, "--action")  # popup opens, never answered
+        done = {}
+        t = threading.Thread(target=lambda: done.update(res=self.choose([q("A?", ["1", "2"])])))
+        t.start()
+        first, again = self.wait_calls(2, "termux-notification")[:2]
+        self.assertIn("--alert-once", again)
+        self.assertNotIn("--alert-once", first)
+        self.assertEqual(again[again.index("--id") + 1], first[first.index("--id") + 1])
+        self.assertNotIn("--sound", again)
+        press(again, "--button2-action")
+        t.join(10)
+        self.assertEqual(done["res"]["answers"], {"A?": "2"})
+        self.assertEqual(len(self.wait_calls(2, "termux-notification")), 2)
+
     def test_popup_terminal_status(self):
         self.cli("mode", "desk")
         self.presenter.on_present = answer_later("terminal", {})
@@ -540,7 +555,7 @@ class PopupTests(ChooseTests):
 
 
 class DialogFallbackTests(ChooseTests):
-    """No Termux:GUI: tapping the notification falls back to termux-dialog."""
+    """No Termux:GUI: a tapped plain notification falls back to termux-dialog; a question does not."""
 
     def test_plain_notification_tap_shows_confirm_dialog(self):
         self.cli("notify", "hello there", "-t", "Hi")
@@ -548,24 +563,20 @@ class DialogFallbackTests(ChooseTests):
         dialog = self.wait_calls(1, "termux-dialog")[0]
         self.assertEqual(dialog[1:], ["confirm", "-t", "Hi", "-i", "hello there"])
 
-    def test_tap_opens_radio_dialog(self):
-        self.runner.dialog_out = '{"code":-1,"text":"3","index":2}'
+    def test_question_tap_keeps_notification_instead_of_dialog(self):
         self.runner.on_notify = lambda argv: press(argv, "--action")
-        res = self.choose([q("A?", ["1", "2", "3", "4"])])
-        self.assertEqual(res["answers"], {"A?": "3"})
-        dialog = [c for c in self.runner.calls if os.path.basename(c[0]) == "termux-dialog"][0]
-        self.assertEqual(dialog[1], "radio")
-        self.assertEqual(dialog[dialog.index("-v") + 1], "1,2,3,4,Other…")
-
-    def test_other_asks_for_text(self):
-        self.runner.dialog_outs = ['{"code":-1,"text":"Other…"}', '{"code":-1,"text":"my own"}']
-        self.runner.on_notify = lambda argv: press(argv, "--action")
-        self.assertEqual(self.choose([q("A?", ["1", "2", "3", "4"])])["answers"], {"A?": "my own"})
-
-    def test_cancelled_dialog_keeps_waiting(self):
-        self.runner.dialog_out = '{"code":-2,"text":""}'
-        self.runner.on_notify = lambda argv: press(argv, "--action")
-        self.assertEqual(self.choose([q("A?", ["1", "2"])], timeout=1)["status"], "timeout")
+        done = {}
+        t = threading.Thread(target=lambda: done.update(res=self.choose([q("A?", ["1", "2"])])))
+        t.start()
+        again = self.wait_calls(2, "termux-notification")[1]
+        self.assertIn("--alert-once", again)
+        toast = self.wait_calls(1, "termux-toast")[0]
+        self.assertEqual(toast[toast.index("-b") + 1], "red")
+        self.assertIn("Tap the notification to retry", toast[-1])
+        press(again, "--button2-action")
+        t.join(10)
+        self.assertEqual(done["res"]["answers"], {"A?": "2"})
+        self.assertNotIn("termux-dialog", [os.path.basename(c[0]) for c in self.runner.calls])
 
 
 class ToastPlanTests(unittest.TestCase):
@@ -659,6 +670,20 @@ class NoteModeNoGuiTests(NoteModeTests):
 
     def test_toast_mode_question_uses_gui(self):
         pass
+
+    def test_error_toast_leaves_notification_buttons_usable(self):
+        """The tap clears the notification; it comes back so "answer with the buttons" can be followed."""
+        self.config(notes="toast", toast_duration="2")
+        self.runner.on_notify = lambda argv: press(argv, "--action")
+        done = {}
+        t = threading.Thread(target=lambda: done.update(res=self.choose([q("A?", ["1", "2"])])))
+        t.start()
+        again = self.wait_calls(2, "termux-notification")[1]
+        self.assertIn("--alert-once", again)
+        self.toasts(1)
+        press(again, "--button1-action")
+        t.join(10)
+        self.assertEqual(done["res"]["answers"], {"A?": "1"})
 
     def test_toast_mode_note_without_gui_still_toasts(self):
         self.config(notes="toast", toast_duration="2")
