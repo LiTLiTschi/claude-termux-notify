@@ -73,7 +73,7 @@ BRIDGE="$DIR/bridge/tnotify-bridge.py"
 TNOTIFY="$DIR/bin/tnotify"
 ok "code: $DIR"
 if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ]; then
-  ln -sf "$TNOTIFY" "$PREFIX/bin/tnotify" && ok "command: tnotify (config, start, stop, restart, status)"
+  ln -sf "$TNOTIFY" "$PREFIX/bin/tnotify" && ok "command: tnotify (config, start, stop, restart, status, update)"
 fi
 
 # --- 3. native popups ---------------------------------------------------------

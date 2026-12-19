@@ -67,7 +67,8 @@ def parser():
     sub.add_parser("health", help="check the bridge is reachable")
     for name, text in (("config", "phone settings: interactive, or show / get KEY / set KEY VALUE"),
                        ("start", "start the bridge (and tunnel) on this phone"), ("stop", "stop them"),
-                       ("restart", "restart them"), ("status", "show bridge/tunnel state")):
+                       ("restart", "restart them"), ("status", "show bridge/tunnel state"),
+                       ("update", "update tnotify itself (git checkout or Claude Code plugin); --check only looks")):
         sub.add_parser(name, help=text)
 
     p = sub.add_parser("notify", help="fire-and-forget notification")
@@ -165,7 +166,7 @@ def run(a):
     return call("/remove", {"id": a.id}, timeout=20), "removed"
 
 
-MANAGE = ("config", "start", "stop", "restart", "status")
+MANAGE = ("config", "start", "stop", "restart", "status", "update")
 
 
 def health_line():

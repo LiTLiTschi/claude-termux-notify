@@ -51,6 +51,103 @@ class ManageBase(unittest.TestCase):
             return f.read()
 
 
+class UpdateTests(ManageBase):
+    """tnotify update in a git checkout: fast-forward from the upstream, restart a running bridge."""
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    def setUp(self):
+        super().setUp()
+        import shutil
+        self.src = os.path.join(self.home, "src")
+        os.makedirs(self.src)
+        for d in ("bin", "bridge"):
+            shutil.copytree(os.path.join(ROOT, d), os.path.join(self.src, d),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        ident = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        self.ident = ident
+        self.git(self.src, "init", "-q", "-b", "main")
+        self.git(self.src, "add", ".")
+        self.git(self.src, *ident, "commit", "-q", "-m", "first")
+        self.origin = os.path.join(self.home, "origin.git")
+        subprocess.run(["git", "clone", "-q", "--bare", self.src, self.origin], check=True)
+        self.inst = os.path.join(self.home, "inst")
+        subprocess.run(["git", "clone", "-q", self.origin, self.inst], check=True)
+        self.cli = os.path.join(self.inst, "bin", "tnotify")
+
+    def push_change(self, name="new.txt", msg="add new file"):
+        with open(os.path.join(self.src, name), "w") as f:
+            f.write("x\n")
+        self.git(self.src, "add", name)
+        self.git(self.src, *self.ident, "commit", "-q", "-m", msg)
+        self.git(self.src, "push", "-q", self.origin, "main")
+
+    def update(self, *args):
+        return subprocess.run([sys.executable, self.cli, "update", *args], env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_up_to_date(self):
+        p = self.update()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("already up to date", p.stdout)
+
+    def test_check_only_reports(self):
+        self.push_change(msg="shiny fix")
+        p = self.update("--check")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("update available: 1 new commit", p.stdout)
+        self.assertIn("shiny fix", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.inst, "new.txt")))
+
+    def test_pulls_and_says_bridge_not_running(self):
+        self.push_change(msg="shiny fix")
+        p = self.update()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("shiny fix", p.stdout)
+        self.assertIn("bridge not running", p.stdout)
+        self.assertTrue(os.path.exists(os.path.join(self.inst, "new.txt")))
+
+    def test_restarts_running_bridge(self):
+        subprocess.run([sys.executable, self.cli, "start"], env=self.env, capture_output=True, timeout=30)
+        self.wait_file(self.out + ".bridge")
+        with open(os.path.join(self.cfg, "bridge.pid")) as f:
+            before = f.read()
+        os.unlink(self.out + ".bridge")
+        self.push_change()
+        p = self.update()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.wait_file(self.out + ".bridge")
+        with open(os.path.join(self.cfg, "bridge.pid")) as f:
+            self.assertNotEqual(f.read(), before)
+
+    def test_refuses_with_local_changes(self):
+        self.push_change()
+        with open(os.path.join(self.inst, "bin", "tnotify"), "a") as f:
+            f.write("# local edit\n")
+        p = self.update()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("local changes", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.inst, "new.txt")))
+
+    def test_plugin_install_uses_claude_plugin_update(self):
+        import shutil
+        plug = os.path.join(self.home, "plugin-copy")
+        shutil.copytree(self.src, plug, ignore=shutil.ignore_patterns(".git"))
+        fake = os.path.join(self.home, "fake-claude")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {self.out}.claude\n')
+        os.chmod(fake, 0o755)
+        env = dict(self.env, TNOTIFY_CLAUDE=fake, GIT_CEILING_DIRECTORIES=self.home)
+        p = subprocess.run([sys.executable, os.path.join(plug, "bin", "tnotify"), "update"], env=env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(self.out + ".claude") as f:
+            self.assertEqual(f.read().splitlines(),
+                             ["plugin marketplace update claude-termux-notify",
+                              "plugin update claude-termux-notify@claude-termux-notify"])
+
+
 class ConfigTests(ManageBase):
     def test_defaults(self):
         p = self.tn("config", "show")

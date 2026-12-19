@@ -1,6 +1,6 @@
 """Phone-side management for tnotify: settings, autostart and the bridge/tunnel processes.
 
-Used by bin/tnotify for: config [show|get|set], start [--quiet], stop, restart, status.
+Used by bin/tnotify for: config [show|get|set], start [--quiet], stop, restart, status, update [--check].
 Settings live in ~/.config/tnotify/config as TNOTIFY_<KEY>=value lines, next to the
 client's TNOTIFY_URL / TNOTIFY_TOKEN, which are preserved.
 """
@@ -72,7 +72,7 @@ def _seconds(v):
 
 SETTINGS += [
     ("notes", "popup", lambda v: v in ("popup", "toast"),
-     "tapped notification text: popup, or toast (questions then use only the GUI popup)", "now"),
+     "tapped notification text: popup, or toast", "now"),
     ("toast_duration", "5", _seconds, "seconds a toast stays (made of 2 s / 3.5 s toasts, never shorter)", "now"),
     ("debug", "off", lambda v: v in ("off", "error", "all"), "toasts on the phone: off, error, all", "now"),
 ]
@@ -213,11 +213,12 @@ def _alive(pid):
 
 
 def _running(name, script):
-    """PID of our process (from the pid file, or found by its script path), else None."""
+    """PID of our process (from the pid file, or found by its script path), else None.
+    The pid file matches by script name, so a bridge started from another checkout counts too."""
     try:
         with open(_pidfile(name)) as f:
             pid = int(f.read().strip())
-        if _alive(pid) and script in _cmdline(pid):
+        if _alive(pid) and os.path.basename(script) in _cmdline(pid):
             return pid
     except (OSError, ValueError):
         pass
@@ -335,6 +336,81 @@ def status(health=None):
     return "\n".join(lines)
 
 
+# ---- update ------------------------------------------------------------------
+PLUGIN = "claude-termux-notify@claude-termux-notify"
+
+
+def _git(*args):
+    p = subprocess.run(["git", "-C", ROOT, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        raise Error(f"git {' '.join(args)}: {(p.stderr or p.stdout).strip() or f'exit {p.returncode}'}")
+    return p.stdout.strip()
+
+
+def _is_checkout():
+    p = subprocess.run(["git", "-C", ROOT, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    return p.returncode == 0 and os.path.realpath(p.stdout.strip()) == os.path.realpath(ROOT)
+
+
+def _update_plugin(check):
+    """Installed as a Claude Code plugin (no git checkout): let Claude Code update it."""
+    claude = os.environ.get("TNOTIFY_CLAUDE") or "claude"
+    if check:
+        print(f"installed as the Claude Code plugin {PLUGIN} in {ROOT}")
+        print("run: tnotify update   (refreshes the marketplace and updates the plugin)")
+        return
+    for argv in ([claude, "plugin", "marketplace", "update", PLUGIN.split("@")[1]],
+                 [claude, "plugin", "update", PLUGIN]):
+        print("$ claude " + " ".join(argv[1:]))
+        try:
+            p = subprocess.run(argv, stdin=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise Error(f"installed as a Claude Code plugin, but 'claude' is not on PATH; run: "
+                        f"claude plugin update {PLUGIN}")
+        if p.returncode != 0:
+            raise Error(f"'{' '.join(argv[1:3])}' failed (exit {p.returncode})")
+    print("restart Claude Code to load the new version")
+
+
+def update(check=False):
+    """Pull the checkout tnotify runs from (fast-forward only), then restart the bridge if it ran."""
+    if not _is_checkout():
+        return _update_plugin(check)
+    branch = subprocess.run(["git", "-C", ROOT, "symbolic-ref", "--short", "-q", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+    if not branch:
+        raise Error(f"{ROOT} is on a detached HEAD; check out a branch first")
+    try:
+        upstream = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    except Error:
+        raise Error(f"branch {branch} in {ROOT} has no upstream; run: git -C {ROOT} branch -u origin/{branch}")
+    remote = upstream.split("/", 1)[0]
+    print(f"checking {upstream} for {ROOT} ...")
+    _git("fetch", "--quiet", remote)
+    old, new = _git("rev-parse", "HEAD"), _git("rev-parse", "@{u}")
+    commits = _git("log", "--oneline", "--no-decorate", "HEAD..@{u}")
+    if not commits:
+        print(f"already up to date ({old[:7]} on {branch})")
+        return
+    count = len(commits.splitlines())
+    if check:
+        print(f"update available: {count} new commit(s) on {upstream}\n{commits}\nrun: tnotify update")
+        return
+    if _git("status", "--porcelain", "--untracked-files=no"):
+        raise Error(f"local changes in {ROOT}; commit or stash them, then run tnotify update again")
+    try:
+        _git("merge", "--ff-only", "--quiet", "@{u}")
+    except Error:
+        raise Error(f"{branch} has diverged from {upstream}; update {ROOT} by hand (git pull --rebase)")
+    print(f"updated {old[:7]} -> {new[:7]} ({count} commit(s)):\n{commits}")
+    if _running("bridge", bridge_script()):
+        # restart with the new code, not the modules already loaded in this process
+        subprocess.run([sys.executable, CLI, "restart"], stdin=subprocess.DEVNULL)
+    else:
+        print("bridge not running; start it with: tnotify start")
+
+
 # ---- CLI ---------------------------------------------------------------------
 def show():
     width = max(len(n) for n, *_ in SETTINGS)
@@ -432,6 +508,8 @@ def main(argv, health=None):
             start()
         elif cmd == "status":
             print(status(health))
+        elif cmd == "update":
+            update(check="--check" in rest)
     except Error as e:
         print(f"tnotify: {e}", file=sys.stderr)
         return 1

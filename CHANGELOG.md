@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- **`tnotify update [--check]`** updates tnotify itself. In a git checkout (the phone) it fetches, fast-forwards the current branch from its upstream (it refuses with local changes or a diverged branch), lists the new commits and restarts the bridge if it was running. Installed as a Claude Code plugin (the server), it runs `claude plugin marketplace update` and `claude plugin update`. `--check` only reports. `tnotify stop`/`restart` now also find a bridge started from another checkout (by the pid file).
+- Fix: a question notification no longer disappears when you tap its text. Termux:API clears it on tap (even with `--ongoing`), so when the popup failed ("Answer with the notification buttons…") the buttons were already gone. The bridge now posts it again silently (`--alert-once`, same id) and removes it only once the question is answered, timed out or cancelled. Also fixed: `tnotify ask --id X` now removes notification `X` when done.
+- Questions no longer fall back to `termux-dialog` when the Termux:GUI popup cannot open (also with `notes popup`): a red toast explains it and the notification stays, so you can tap it again to retry or answer with its buttons. Plain notifications still fall back to `termux-dialog`.
+- Claude is now told, in the prompt context and the skill, to use HTML rendering (`choose --html`) whenever it might help: mockups, tables, diffs, diagrams, small charts.
 - Fix: "Claude done" no longer stays held back after you interrupt a background agent. Claude Code sends no `SubagentStop` for an agent stopped with Esc, so with `idle` set to `agents` the session counted as busy until the 6 h expiry. An agent now stops counting when its own transcript ends with an interruption, or when the Claude process that started it has exited (quit, crash, `--resume`).
 
 ## 0.3.0 (2026-12-18)

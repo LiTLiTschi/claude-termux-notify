@@ -46,7 +46,7 @@ It sets up the phone only; the plugin itself is installed in Claude Code on the 
    python3 `/claude-termux-notify/bridge/tnotify-bridge.py >> `/.config/tnotify/bridge.log 2>&1 &
    ```
    If the current Python lacks `termuxgui`, the bridge restarts itself with `$TNOTIFY_PYTHON` or ``/.venv/bin/python3`.
-   Without `termuxgui`, tapping a notification falls back to `termux-dialog`, and desk mode behaves like away mode.
+   Without `termuxgui`, tapping a plain notification falls back to `termux-dialog`, and desk mode behaves like away mode. Questions never use `termux-dialog`: when the popup cannot open, a red toast says so and the notification stays, so you can tap it again or use its buttons.
    To start it automatically, add that line to ``/.bashrc` inside an `if ! pgrep -f tnotify-bridge.py` check.
 3. Optional widgets: run `sh `/claude-termux-notify/bridge/install-widgets.sh`, then add the Termux:Widget widget.
    This gives you **Claude · At desk / Away / Silent / Restart bridge** buttons.
@@ -96,6 +96,7 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 |---|---|
 | `tnotify config` | Interactive settings menu; also `config show` / `get KEY` / `set KEY VALUE` |
 | `tnotify start` / `stop` / `restart` / `status` | Control the bridge and, with `connection reverse-ssh`, the tunnel |
+| `tnotify update [--check]` | Update tnotify itself. In a git checkout: fast-forward from its upstream and restart a running bridge. As a Claude Code plugin: `claude plugin marketplace update` + `claude plugin update`. `--check` only looks |
 
 Settings: `autostart` (on/off, edits your login shell's rc file), `connection` (local / lan / reverse-ssh), `server` (user@host),
 `port`, `remote_port`, `vibrate` (off or a pattern like `200,100,200`: on, off, on, ... in ms; see below), `sound` (on/off),
