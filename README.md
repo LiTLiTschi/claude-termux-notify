@@ -5,7 +5,7 @@ A Claude Code plugin that talks to you through your Android phone with
 
 - **Notifications** when Claude finishes or needs input.
 - **AskUserQuestion answered on the phone**, as option buttons in a notification or as a native popup.
-- **Popups** that show descriptions, preview text and **HTML mockups**, for design choices.
+- **Popups** that show descriptions, preview text and **rendered HTML** (mockups, tables, diffs, diagrams). Claude is told to use it whenever it helps you decide.
 - **Three modes:** `/tdesk` opens a popup right away, `/taway` sends a notification, `/tsilent` turns everything off. You can also switch them from Termux:Widget buttons.
 - **Three ways to connect:** localhost, a remote IP, or a reverse SSH tunnel opened from the phone.
 
@@ -25,6 +25,10 @@ Claude Code ──hooks / tnotify──HTTP+token──▶ tnotify-bridge (phone
 
 The mode is stored on the phone (``/.config/tnotify/mode`), so it also applies when Claude runs on a server.
 If you tap **Terminal**, don't answer in time (10 min by default), or the phone can't be reached, the question shows in the terminal as usual.
+
+A question's notification stays until the question is answered (on the phone or in the terminal), times out or is cancelled.
+Tapping its text opens the popup but leaves the notification in place. If the popup can't open, a red toast says why:
+tap the notification again to retry, or use its buttons.
 
 ## Phone setup (Termux)
 
@@ -74,6 +78,16 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 | remote IP | bridge `--host 0.0.0.0` | `TNOTIFY_URL=http://<phone-ip>:7878` (trusted LAN/VPN only: plain HTTP) |
 | reverse SSH | bridge + `bridge/tnotify-tunnel.sh user@server` | `TNOTIFY_URL=http://127.0.0.1:7878` |
 
+## Updating
+
+- **Phone:** `tnotify update` pulls the checkout `tnotify` runs from (fast-forward only; it stops if you have local
+  changes) and restarts the bridge if it was running. `tnotify update --check` only shows the new commits.
+  Make sure `$PREFIX/bin/tnotify` points into the checkout the bridge runs from (the installer links it).
+- **Claude side:** `tnotify update` run from the plugin install refreshes the marketplace and runs
+  `claude plugin update claude-termux-notify@claude-termux-notify`; or use `/plugin` in Claude Code. Restart Claude Code afterwards.
+
+Updating from 0.3.0 or older (no `update` command yet): `git -C ~/claude-termux-notify pull && tnotify restart` once.
+
 ## Commands
 
 **Slash commands:** `/tdesk`, `/taway`, `/tsilent`.
@@ -86,7 +100,7 @@ TNOTIFY_TOKEN=<output of: python3 bridge/tnotify-bridge.py --print-token>
 | `tnotify mode [desk\|away\|silent]` | Show or set the mode |
 | `tnotify notify "text" [-t title] [--priority high] [--sound] [--vibrate]` | Status notification |
 | `tnotify ask "question" [--timeout 600]` | Free-text answer |
-| `tnotify choose "question" "Label=description" … [--multi] [--html "Label=mock.html"]` | Pick an option (HTML mockups appear in the popup) |
+| `tnotify choose "question" "Label=description" … [--multi] [--html "Label=card.html"]` | Pick an option; each `--html` file is rendered in the popup (inline CSS/SVG, no JS, ~360 px wide) |
 | `tnotify dialog confirm\|text\|radio\|… "title" [--values a,b]` | Plain `termux-dialog` |
 | `tnotify toast "text"` · `vibrate` · `remove <id>` | Helpers |
 
@@ -107,10 +121,10 @@ Settings: `autostart` (on/off, edits your login shell's rc file), `connection` (
 **Custom vibration:** Android 8+ ignores a notification's own vibration pattern, so with a pattern set the bridge posts notifications on its own channel `Claude-tnotify` and plays the pattern itself with `termux-vibrate` (a silent ringer stays silent). Turn vibration off for that channel once (Settings > Apps > Termux:API > Notifications > Claude-tnotify), otherwise the default buzz plays on top. Applies to "done" and question notifications. `vibrate off` changes nothing.
 Example for a reverse SSH tunnel: `tnotify config set connection reverse-ssh; tnotify config set server liu@192.168.178.2; tnotify restart`.
 
-**Popups or toasts** (`notes`): with `popup` (default), tapping a notification opens its full text in a Termux:GUI
-popup, or a `termux-dialog` when Termux:GUI is unavailable (that dialog always has No/Yes buttons; they do nothing).
-With `toast`, the text is shown as a toast instead, and questions use only the Termux:GUI popup: if it cannot
-open, a red error toast says why, and you answer with the notification buttons or in the terminal.
+**Popups or toasts** (`notes`, for plain notifications): with `popup` (default), tapping a notification opens its full
+text in a Termux:GUI popup, or a `termux-dialog` when Termux:GUI is unavailable (that dialog always has No/Yes buttons;
+they do nothing). With `toast`, the text is shown as a toast instead. Questions are not affected: they only ever use
+the Termux:GUI popup, and keep their notification when it cannot open (see [Modes](#modes)).
 Android toasts last only 2 s or 3.5 s, so a toast of `toast_duration` seconds is a row of them whose total is
 the closest to that value but never shorter (5 → 3.5 + 2, 6 → 3 × 2, 7 → 2 × 3.5).
 

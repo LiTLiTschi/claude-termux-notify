@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tnotify_gui import NotReady, Presenter  # noqa: E402,F401  (no termuxgui import here)
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 CONFIG_DIR = os.path.expanduser(os.environ.get("TNOTIFY_CONFIG_DIR", "~/.config/tnotify"))
 DIALOG_WIDGETS = {"confirm", "text", "radio", "checkbox", "spinner", "date", "time", "counter"}
 PRIORITIES = {"min", "low", "default", "high", "max"}

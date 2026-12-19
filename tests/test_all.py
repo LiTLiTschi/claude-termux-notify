@@ -128,7 +128,7 @@ class BridgeTests(Base):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(self.url + "/health")
         self.assertEqual(cm.exception.code, 401)
-        self.assertEqual(self.cli("health")[:2], (0, "ok (bridge 0.3.0)"))
+        self.assertEqual(self.cli("health")[:2], (0, "ok (bridge 0.4.0)"))
 
     def test_wrong_token_runs_nothing(self):
         os.environ["TNOTIFY_TOKEN"] = "nope"
